@@ -1,6 +1,6 @@
 //! `oms-tool-git` — Opt-in native **Git** and **Jujutsu (`jj`)** VCS adapter, per-agent
 //! selective hunk staging engine, and agentic Conventional Commit workflow tool for OMS v2
-//! (`P1-22`, RFC-0001 §4.3, §4.4 Slot 3, `R13`, `CS-60`).
+//! (RFC-0001 §4.3, §4.4 Slot 3, `R13`, `CS-60`).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` (`CS-15`, `CS-64`).

@@ -1552,6 +1552,534 @@ async fn git_tool_scrubs_secrets_from_status_diff_paths_and_commit_details_json(
     assert!(!mocked_json.contains("ghp_EntrySecret999"));
 }
 
+#[tokio::test]
+async fn git_tool_diff_bounds_details_json_for_many_header_only_files_and_long_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(dir.path());
+
+    // 1. 400 header-only FileDiff sections (binary, mode-only, pure rename, empty new/deleted)
+    //    with long paths MUST terminate early and stay tightly bounded under max_output_bytes=512.
+    let mut header_only_diff = String::new();
+    let long_dir = "nested_".repeat(35);
+    for idx in 0..400usize {
+        match idx % 5 {
+            0 => writeln!(
+                header_only_diff,
+                "diff --git a/{long_dir}/bin_{idx:04}.bin b/{long_dir}/bin_{idx:04}.bin\n\
+                 index 1111111..2222222 100644\n\
+                 Binary files a/{long_dir}/bin_{idx:04}.bin and b/{long_dir}/bin_{idx:04}.bin differ"
+            )
+            .unwrap(),
+            1 => writeln!(
+                header_only_diff,
+                "diff --git a/{long_dir}/script_{idx:04}.sh b/{long_dir}/script_{idx:04}.sh\n\
+                 old mode 100644\n\
+                 new mode 100755"
+            )
+            .unwrap(),
+            2 => writeln!(
+                header_only_diff,
+                "diff --git a/{long_dir}/old_{idx:04}.txt b/{long_dir}/new_{idx:04}.txt\n\
+                 similarity index 100%\n\
+                 rename from {long_dir}/old_{idx:04}.txt\n\
+                 rename to {long_dir}/new_{idx:04}.txt"
+            )
+            .unwrap(),
+            3 => writeln!(
+                header_only_diff,
+                "diff --git a/{long_dir}/empty_new_{idx:04}.txt b/{long_dir}/empty_new_{idx:04}.txt\n\
+                 new file mode 100644\n\
+                 index 0000000..e69de29"
+            )
+            .unwrap(),
+            _ => writeln!(
+                header_only_diff,
+                "diff --git a/{long_dir}/empty_del_{idx:04}.txt b/{long_dir}/empty_del_{idx:04}.txt\n\
+                 deleted file mode 100644\n\
+                 index e69de29..0000000"
+            )
+            .unwrap(),
+        }
+    }
+
+    let many_runner = Arc::new(ScriptedRawRunner::new(vec![ok_raw_reply(
+        header_only_diff.into_bytes(),
+    )]));
+    let mut small_cfg = GitToolConfig::new(dir.path());
+    small_cfg.max_output_bytes = 512;
+    let many_tool = GitTool::with_runner(small_cfg.clone(), many_runner).unwrap();
+    let many_out = many_tool
+        .execute(
+            invocation(json!({ "operation": "diff", "parse_hunks": true })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let many_json_bytes = serde_json::to_string(&many_out.details_json).unwrap().len();
+    let many_files = many_out.details_json["parsed"]["files"].as_array().unwrap();
+    assert_eq!(many_out.details_json["truncated"], true);
+    assert!(
+        many_files.len() <= 3,
+        "expected header-only diff loop to stop early, got {} files",
+        many_files.len()
+    );
+    assert!(
+        many_json_bytes < 4_096,
+        "expected bounded details_json for 400 header-only files, got {many_json_bytes} bytes"
+    );
+
+    // 2. A single header-only FileDiff with a multi-KiB path MUST cap old_path/new_path/path.
+    let giant_path = format!("{}leaf.bin", "deep_segment/".repeat(250));
+    let giant_path_diff = format!(
+        "diff --git a/{giant_path} b/{giant_path}\n\
+         index 1111111..2222222 100644\n\
+         Binary files a/{giant_path} and b/{giant_path} differ\n"
+    );
+    let giant_runner = Arc::new(ScriptedRawRunner::new(vec![ok_raw_reply(
+        giant_path_diff.into_bytes(),
+    )]));
+    let giant_tool = GitTool::with_runner(small_cfg, giant_runner).unwrap();
+    let giant_out = giant_tool
+        .execute(
+            invocation(json!({ "operation": "diff", "parse_hunks": true })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let giant_json_bytes = serde_json::to_string(&giant_out.details_json)
+        .unwrap()
+        .len();
+    let capped_path = giant_out.details_json["parsed"]["files"][0]["path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(giant_out.details_json["truncated"], true);
+    assert!(capped_path.contains("[truncated]"));
+    assert!(capped_path.len() < 512);
+    assert!(
+        giant_json_bytes < 4_096,
+        "expected bounded details_json for oversized header-only path, got {giant_json_bytes} bytes"
+    );
+
+    // 3. A small header-only diff fitting within max_output_bytes MUST remain untruncated.
+    let small_header_diff = concat!(
+        "diff --git a/a.bin b/a.bin\nindex 1111111..2222222 100644\nBinary files a/a.bin and b/a.bin differ\n",
+        "diff --git a/b.txt b/b.txt\nnew file mode 100644\nindex 0000000..e69de29\n",
+        "diff --git a/c.sh b/c.sh\nold mode 100644\nnew mode 100755\n",
+    );
+    let ok_runner = Arc::new(ScriptedRawRunner::new(vec![ok_raw_reply(
+        small_header_diff.as_bytes().to_vec(),
+    )]));
+    let mut ok_cfg = GitToolConfig::new(dir.path());
+    ok_cfg.max_output_bytes = 2_048;
+    let ok_tool = GitTool::with_runner(ok_cfg, ok_runner).unwrap();
+    let ok_out = ok_tool
+        .execute(
+            invocation(json!({ "operation": "diff", "parse_hunks": true })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_out.details_json["truncated"], false);
+    assert_eq!(
+        ok_out.details_json["parsed"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn git_tool_stage_hunks_agent_plan_bounds_other_and_entangled_files_and_preserves_empty_patch()
+ {
+    // 1. Many `Other`-only files (`selective_patch == ""`) MUST stop emitting once budgets
+    //    exhaust and MUST keep `selective_patch` as `""`.
+    let other_dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(other_dir.path());
+    fs::create_dir_all(other_dir.path().join("src")).unwrap();
+
+    let other_journal = Arc::new(ChangeJournal::in_memory());
+    let target_agent = AgentId::new("worker-other-cap").unwrap();
+    for idx in 0..80usize {
+        let rel = format!("src/other_{idx:03}.rs");
+        let base = format!("pub fn fn_{idx:03}() {{ /* base */ }}\n");
+        let stale_before = format!("pub fn fn_{idx:03}() {{ /* old */ }}\n");
+        // Stale pre-commit record ensures path is in `touched_paths_for_scope` while HEAD
+        // matches `after`, so later developer worktree edits are classified purely as `Other`.
+        other_journal
+            .record_change(ChangeInput {
+                agent_id: target_agent.clone(),
+                parent_agent_id: None,
+                tool: "edit".to_owned(),
+                path: SafeRepoPath::parse(&rel).unwrap(),
+                before: Some(stale_before),
+                after: Some(base.clone()),
+                timestamp_unix_ms: u64::try_from(idx.saturating_add(1)).unwrap_or(1),
+            })
+            .unwrap();
+        fs::write(other_dir.path().join(&rel), base).unwrap();
+    }
+    run_git_cli(other_dir.path(), &["add", "."]);
+    run_git_cli(
+        other_dir.path(),
+        &["commit", "-q", "-m", "chore: seed 80 files"],
+    );
+
+    for idx in 0..80usize {
+        let rel = format!("src/other_{idx:03}.rs");
+        let dev_edit =
+            format!("pub fn fn_{idx:03}() {{ /* dev_unrecorded_change_payload_{idx:03} */ }}\n");
+        fs::write(other_dir.path().join(&rel), dev_edit).unwrap();
+    }
+
+    let mut other_cfg = GitToolConfig::new(other_dir.path()).with_journal(other_journal);
+    other_cfg.max_output_bytes = 512;
+    let other_tool = GitTool::new(other_cfg).unwrap();
+    let other_out = other_tool
+        .execute(
+            invocation(json!({
+                "operation": "stage_hunks",
+                "agent_id": "worker-other-cap",
+                "fail_on_entangled": false
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let other_json_bytes = serde_json::to_string(&other_out.details_json)
+        .unwrap()
+        .len();
+    let other_files = other_out.details_json["files"].as_array().unwrap();
+    assert!(
+        other_files.len() < 15,
+        "expected Other-only files to stop early when budgets exhaust, got {}",
+        other_files.len()
+    );
+    assert!(
+        other_json_bytes < 4_096,
+        "expected bounded details_json for 80 Other-only files, got {other_json_bytes} bytes"
+    );
+    for file_entry in other_files {
+        assert_eq!(file_entry["selective_patch"], "");
+    }
+
+    // 2. Many `Entangled` files (`fail_on_entangled=false`, `selective_patch == ""`) MUST also
+    //    stop emitting early and preserve `selective_patch == ""`.
+    let ent_dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(ent_dir.path());
+    fs::create_dir_all(ent_dir.path().join("src")).unwrap();
+    for idx in 0..80usize {
+        let rel = format!("src/ent_{idx:03}.rs");
+        fs::write(
+            ent_dir.path().join(&rel),
+            format!("pub fn ent_{idx:03}() {{ /* head */ }}\n"),
+        )
+        .unwrap();
+    }
+    run_git_cli(ent_dir.path(), &["add", "."]);
+    run_git_cli(
+        ent_dir.path(),
+        &["commit", "-q", "-m", "chore: seed entangled"],
+    );
+
+    let ent_journal = Arc::new(ChangeJournal::in_memory());
+    let ent_agent = AgentId::new("worker-ent-cap").unwrap();
+    for idx in 0..80usize {
+        let rel = format!("src/ent_{idx:03}.rs");
+        let after_agent = format!("pub fn ent_{idx:03}() {{ /* agent_edit_{idx:03} */ }}\n");
+        let after_dev = format!("pub fn ent_{idx:03}() {{ /* dev_overwrite_{idx:03} */ }}\n");
+        ent_journal
+            .record_change(ChangeInput {
+                agent_id: ent_agent.clone(),
+                parent_agent_id: None,
+                tool: "edit".to_owned(),
+                path: SafeRepoPath::parse(&rel).unwrap(),
+                before: Some(format!("pub fn ent_{idx:03}() {{ /* head */ }}\n")),
+                after: Some(after_agent),
+                timestamp_unix_ms: u64::try_from(idx.saturating_add(1)).unwrap_or(1),
+            })
+            .unwrap();
+        fs::write(ent_dir.path().join(&rel), after_dev).unwrap();
+    }
+
+    let mut ent_cfg = GitToolConfig::new(ent_dir.path()).with_journal(ent_journal);
+    ent_cfg.max_output_bytes = 512;
+    let ent_tool = GitTool::new(ent_cfg).unwrap();
+    let ent_out = ent_tool
+        .execute(
+            invocation(json!({
+                "operation": "stage_hunks",
+                "agent_id": "worker-ent-cap",
+                "fail_on_entangled": false
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let ent_json_bytes = serde_json::to_string(&ent_out.details_json).unwrap().len();
+    let ent_files = ent_out.details_json["files"].as_array().unwrap();
+    assert!(
+        ent_files.len() < 15,
+        "expected Entangled files to stop early when budgets exhaust, got {}",
+        ent_files.len()
+    );
+    assert!(
+        ent_json_bytes < 4_096,
+        "expected bounded details_json for 80 Entangled files, got {ent_json_bytes} bytes"
+    );
+    for file_entry in ent_files {
+        assert_eq!(file_entry["selective_patch"], "");
+    }
+
+    // 3. When an earlier `Own` file exhausts `patch_budget` to 0 (via long unchanged context
+    //    lines included in its unified patch) while `file_meta_budget` and `ops_budget` remain
+    //    available, a subsequent `Entangled` file with empty `selective_patch` MUST preserve `""`
+    //    (NOT rewrite it to `"[truncated]"`).
+    let mix_dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(mix_dir.path());
+    fs::create_dir_all(mix_dir.path().join("src")).unwrap();
+    let long_ctx = "context_".repeat(25);
+    let mut own_lines = Vec::new();
+    for line_idx in 0..40usize {
+        own_lines.push(format!("// line_{line_idx:02} {long_ctx}"));
+    }
+    let own_head = format!("{}\n", own_lines.join("\n"));
+    let mut own_edited = own_lines;
+    for target_idx in [4usize, 14, 24, 34] {
+        own_edited[target_idx] = format!("let _v{target_idx} = 1;");
+    }
+    let own_after = format!("{}\n", own_edited.join("\n"));
+
+    fs::write(mix_dir.path().join("src/a_own.rs"), &own_head).unwrap();
+    fs::write(mix_dir.path().join("src/b_ent.rs"), "fn ent() {}\n").unwrap();
+    run_git_cli(mix_dir.path(), &["add", "."]);
+    run_git_cli(mix_dir.path(), &["commit", "-q", "-m", "chore: seed mixed"]);
+
+    fs::write(mix_dir.path().join("src/a_own.rs"), &own_after).unwrap();
+    fs::write(mix_dir.path().join("src/b_ent.rs"), "fn dev() {}\n").unwrap();
+
+    let mix_journal = Arc::new(ChangeJournal::in_memory());
+    let mix_agent = AgentId::new("worker-mix-cap").unwrap();
+    mix_journal
+        .record_change(ChangeInput {
+            agent_id: mix_agent.clone(),
+            parent_agent_id: None,
+            tool: "edit".to_owned(),
+            path: SafeRepoPath::parse("src/a_own.rs").unwrap(),
+            before: Some(own_head),
+            after: Some(own_after),
+            timestamp_unix_ms: 1,
+        })
+        .unwrap();
+    mix_journal
+        .record_change(ChangeInput {
+            agent_id: mix_agent,
+            parent_agent_id: None,
+            tool: "edit".to_owned(),
+            path: SafeRepoPath::parse("src/b_ent.rs").unwrap(),
+            before: Some("fn ent() {}\n".to_owned()),
+            after: Some("fn agent_ent() {}\n".to_owned()),
+            timestamp_unix_ms: 2,
+        })
+        .unwrap();
+
+    let mut mix_cfg = GitToolConfig::new(mix_dir.path()).with_journal(mix_journal);
+    mix_cfg.max_output_bytes = 2_048;
+    let mix_tool = GitTool::new(mix_cfg).unwrap();
+    let mix_out = mix_tool
+        .execute(
+            invocation(json!({
+                "operation": "stage_hunks",
+                "agent_id": "worker-mix-cap",
+                "fail_on_entangled": false
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let mix_files = mix_out.details_json["files"].as_array().unwrap();
+    assert_eq!(mix_files.len(), 2);
+    assert_eq!(mix_files[0]["path"], "src/a_own.rs");
+    assert!(
+        mix_files[0]["selective_patch"]
+            .as_str()
+            .unwrap()
+            .contains("[truncated]"),
+        "expected first Own file to exhaust patch_budget"
+    );
+    assert_eq!(mix_files[1]["path"], "src/b_ent.rs");
+    assert_eq!(
+        mix_files[1]["selective_patch"], "",
+        "empty selective_patch on Entangled entry must never be rewritten to [truncated]"
+    );
+}
+
+#[tokio::test]
+async fn git_tool_multi_commit_dry_run_caps_and_scrubs_plan_details_json() {
+    let dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    let base_changelog = "# Changelog\n\n## [Unreleased]\n\n### Added\n- Seed item\n";
+    fs::write(dir.path().join(CHANGELOG_FILENAME), base_changelog).unwrap();
+    for idx in 0..20usize {
+        fs::write(
+            dir.path().join(format!("src/mod_{idx:02}.rs")),
+            format!("pub fn mod_{idx:02}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    run_git_cli(dir.path(), &["add", "."]);
+    run_git_cli(dir.path(), &["commit", "-q", "-m", "chore: seed modules"]);
+    let initial_head = run_git_cli(dir.path(), &["rev-parse", "HEAD"]);
+
+    // Modify all 20 files so a 20-commit split with large bodies/footers/changelog validates cleanly.
+    let mut commits = Vec::new();
+    for idx in 0..20usize {
+        let rel = format!("src/mod_{idx:02}.rs");
+        fs::write(
+            dir.path().join(&rel),
+            format!("pub fn mod_{idx:02}() {{ let _updated = {idx}; }}\n"),
+        )
+        .unwrap();
+        let mut msg = ConventionalMessage::new(
+            ConventionalType::Feat,
+            Some(format!("m{idx:02}")),
+            format!("add feature {idx:02}"),
+        );
+        msg.body = vec![
+            format!(
+                "Detailed note with ghp_DryRunPlanSecret999 and padding: {}",
+                "body_payload_".repeat(40)
+            ),
+            format!("Second paragraph: {}", "extra_body_".repeat(40)),
+        ];
+        msg.footers = vec![format!("Refs: #{idx}")];
+
+        let changelog = if idx == 0 {
+            let mut additions = BTreeMap::new();
+            additions.insert(
+                ChangelogCategory::Added,
+                (0..10usize)
+                    .map(|entry| {
+                        format!(
+                            "Dry-run changelog bullet {entry:02} {}",
+                            "details_".repeat(20)
+                        )
+                    })
+                    .collect(),
+            );
+            Some(PlannedChangelogUpdate {
+                path: None,
+                update: ChangelogUpdate {
+                    additions,
+                    deletions: BTreeMap::new(),
+                },
+            })
+        } else {
+            None
+        };
+
+        commits.push(CommitPlan {
+            message: msg,
+            selections: vec![HunkSelection {
+                path: SafeRepoPath::parse(&rel).unwrap(),
+                hunks: HunkSpec::All,
+            }],
+            dependencies: if idx == 0 {
+                Vec::new()
+            } else {
+                vec![idx.saturating_sub(1)]
+            },
+            changelog,
+        });
+    }
+    let large_split = MultiCommitSplit { commits };
+
+    let mut small_cfg = GitToolConfig::new(dir.path());
+    small_cfg.max_output_bytes = 512;
+    let capped_tool = GitTool::new(small_cfg).unwrap();
+    let dry_out = capped_tool
+        .execute(
+            invocation(json!({
+                "operation": "multi_commit",
+                "plan": large_split,
+                "dry_run": true
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+
+    let dry_json = serde_json::to_string(&dry_out.details_json).unwrap();
+    assert_eq!(dry_out.details_json["dry_run"], true);
+    assert_eq!(dry_out.details_json["truncated"], true);
+    assert_eq!(
+        dry_out.details_json["execution_order"]
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    let emitted_commits = dry_out.details_json["plan"]["commits"].as_array().unwrap();
+    assert!(
+        emitted_commits.len() < 20,
+        "expected dry_run plan commits to cap under max_output_bytes=512, got {}",
+        emitted_commits.len()
+    );
+    assert!(
+        dry_json.len() < 2_048,
+        "expected bounded dry_run details_json, got {} bytes",
+        dry_json.len()
+    );
+    assert!(!dry_json.contains("ghp_DryRunPlanSecret999"));
+    assert_eq!(
+        run_git_cli(dir.path(), &["rev-parse", "HEAD"]),
+        initial_head
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(CHANGELOG_FILENAME)).unwrap(),
+        base_changelog
+    );
+
+    // A small plan within default max_output_bytes MUST remain untruncated.
+    let small_split = MultiCommitSplit {
+        commits: vec![CommitPlan {
+            message: ConventionalMessage::new(
+                ConventionalType::Feat,
+                Some("m00".to_owned()),
+                "add single feature",
+            ),
+            selections: vec![HunkSelection {
+                path: SafeRepoPath::parse("src/mod_00.rs").unwrap(),
+                hunks: HunkSpec::All,
+            }],
+            dependencies: Vec::new(),
+            changelog: None,
+        }],
+    };
+    let default_tool = GitTool::new(GitToolConfig::new(dir.path())).unwrap();
+    let small_out = default_tool
+        .execute(
+            invocation(json!({
+                "operation": "multi_commit",
+                "plan": small_split,
+                "dry_run": true
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(small_out.details_json["dry_run"], true);
+    assert_eq!(small_out.details_json["truncated"], false);
+    assert_eq!(
+        small_out.details_json["plan"]["commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 // ============================================================================
 // Unified Diff Header Space Paths & Jujutsu Force Branch Delete Policy
 // ============================================================================

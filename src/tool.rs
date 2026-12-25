@@ -27,8 +27,8 @@ use self::{
     redact::{
         sanitize_agent_plan, sanitize_branch_result, sanitize_changelog_report,
         sanitize_commit_result, sanitize_diff_result, sanitize_lint_report, sanitize_log_entries,
-        sanitize_multi_commit_result, sanitize_stage_hunks_result, sanitize_status_report,
-        scrub_json_strings,
+        sanitize_multi_commit_result, sanitize_multi_commit_split, sanitize_stage_hunks_result,
+        sanitize_status_report, scrub_json_strings,
     },
     schema::{
         BranchOpKind, GitToolInput, build_capabilities, build_footprint, git_tool_input_schema,
@@ -499,10 +499,13 @@ impl GitTool {
                         "validated multi-commit plan ({} commits, dry_run=true)",
                         preflight.execution_order.len()
                     );
+                    let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                    let (sanitized_plan, plan_truncated) = sanitize_multi_commit_split(split, cap);
                     let mut details = json!({
                         "dry_run": true,
                         "execution_order": preflight.execution_order,
-                        "plan": split,
+                        "plan": sanitized_plan,
+                        "truncated": plan_truncated,
                     });
                     scrub_json_strings(&mut details);
                     return Ok(ToolOutput {

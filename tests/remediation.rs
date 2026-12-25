@@ -1,6 +1,6 @@
-//! Behavior-named regression tests verifying remediation of independent verifier findings
-//! across secret scrubbing, multi-commit splitting, clean-environment confinement, per-agent
-//! attribution, `R13` validation, Jujutsu command builders, and Keep-a-Changelog preservation.
+//! Behavior-named regression tests covering secret scrubbing, multi-commit splitting,
+//! clean-environment confinement, per-agent attribution, `R13` validation, Jujutsu command
+//! builders, and Keep-a-Changelog preservation.
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -9,7 +9,6 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -24,8 +23,8 @@ use oms_tool_git::{
     CommitRequest, ConventionalMessage, ConventionalType, DiffRequest, GitTool, GitToolConfig,
     GitToolError, HunkSelection, HunkSpec, LogRequest, MAX_CHANGELOG_BYTES,
     MAX_JOURNAL_SNAPSHOT_BYTES, MAX_SUBJECT_CHARS, MultiCommitSplit, OwnershipStatus,
-    REDACTED_SECRET_MARKER, RevisionSpec, SafeRepoPath, StatusRequest, TokioCommandRunner,
-    VcsBackend, VcsExecutionConfig, VcsPreference, apply_changelog_update, build_jj_commit_args,
+    REDACTED_SECRET_MARKER, RevisionSpec, SafeRepoPath, StatusRequest, VcsBackend,
+    VcsExecutionConfig, VcsPreference, apply_changelog_update, build_jj_commit_args,
     execute_multi_commit, format_text_patch, parse_unified_diff, scrub_secrets,
 };
 use serde_json::json;
@@ -135,7 +134,7 @@ fn ok_reply(stdout: impl Into<String>) -> CommandOutput {
 }
 
 // ============================================================================
-// Issue 1: Secret Scrubber Boundaries & Uncorrupted Git Patch Staging
+// Secret Scrubber Boundaries & Uncorrupted Git Patch Staging
 // ============================================================================
 
 #[test]
@@ -294,7 +293,7 @@ async fn stage_hunks_and_multi_commit_preserve_secret_like_code_fixtures_without
 }
 
 // ============================================================================
-// Issue 2: MultiCommitSplit Same-File Multi-Hunk, LineRange, Staged, Untracked, Length
+// MultiCommitSplit Same-File Multi-Hunk, LineRange, Staged, Untracked, Length
 // ============================================================================
 
 #[tokio::test]
@@ -738,7 +737,7 @@ fn multi_commit_auto_planner_bounds_synthesized_subjects_within_seventy_two_char
 }
 
 // ============================================================================
-// Issue 3: Clean Environment, Hostile fsmonitor Defense, Process Tree, ConfinedRoot
+// Clean Environment, Hostile fsmonitor Defense, Process Tree, ConfinedRoot
 // ============================================================================
 
 #[tokio::test]
@@ -805,6 +804,10 @@ async fn git_backend_read_commands_disable_fsmonitor_and_block_hostile_config_ho
 #[cfg(unix)]
 #[tokio::test]
 async fn tokio_command_runner_strips_ambient_env_and_kills_process_tree_on_timeout() {
+    use std::time::Duration;
+
+    use oms_tool_git::TokioCommandRunner;
+
     let dir = tempfile::tempdir().unwrap();
     let runner = TokioCommandRunner;
 
@@ -911,7 +914,7 @@ async fn confined_changelog_read_rejects_oversized_files_and_symlinks() {
 }
 
 // ============================================================================
-// Issue 4: Agent Plan Resilience & Attribution Entanglement / Stale Record Fixes
+// Agent Plan Resilience & Attribution Entanglement / Stale Record Fixes
 // ============================================================================
 
 #[tokio::test]
@@ -1092,7 +1095,7 @@ fn change_journal_short_circuits_clean_files_and_skips_stale_precommit_records()
 }
 
 // ============================================================================
-// Issue 5: R13 Bypasses, `--` Separator, Clean Tracked Staging, Index Reconcile, jj
+// R13 Bypasses, `--` Separator, Clean Tracked Staging, Index Reconcile, jj
 // ============================================================================
 
 #[test]
@@ -1423,7 +1426,7 @@ async fn jj_commit_builder_protects_leading_dash_messages_forwards_author_and_re
 }
 
 // ============================================================================
-// Issue 6: Details Redaction/Capping, Changelog Preservation, StatusRequest, Mutual Exclusion, CRLF
+// Details Redaction/Capping, Changelog Preservation, StatusRequest, Mutual Exclusion, CRLF
 // ============================================================================
 
 #[tokio::test]

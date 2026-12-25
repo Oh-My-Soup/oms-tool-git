@@ -1,8 +1,6 @@
 //! Isolated temporary-index selective commits and fail-closed shared-index reconciliation
 //! for [`GitBackend`].
 
-use std::path::{Path, PathBuf};
-
 use oms_sdk::CancelSignal;
 
 use super::GitBackend;
@@ -49,8 +47,12 @@ impl GitBackend {
                 message: "isolated selective patch is empty; nothing to commit".to_owned(),
             });
         }
+        if has_patch {
+            self.validate_unified_patch_safety(patch_text)?;
+        }
 
-        // Validate `--git-dir` strictly inside the workspace boundary and ensure it is a real dir.
+        // Validate `--git-dir` inside the workspace boundary or as a bidirectionally verified
+        // linked Git worktree admin directory.
         let git_dir_out = self
             .run_read(
                 vec!["rev-parse".to_owned(), "--git-dir".to_owned()],
@@ -63,19 +65,7 @@ impl GitBackend {
         if raw_git_dir.is_empty() {
             return Err(GitToolError::NotARepository);
         }
-        let git_dir_candidate = if Path::new(raw_git_dir).is_absolute() {
-            PathBuf::from(raw_git_dir)
-        } else {
-            self.boundary.as_path().join(raw_git_dir)
-        };
-        let contained_git_dir = self.boundary.resolve(&git_dir_candidate)?;
-        let git_dir_meta = std::fs::symlink_metadata(&contained_git_dir.absolute)
-            .map_err(|error| GitToolError::io("inspecting git directory", &error))?;
-        if git_dir_meta.file_type().is_symlink() || !git_dir_meta.is_dir() {
-            return Err(GitToolError::workspace_escape(
-                "resolved git directory is not a real directory inside workspace boundary",
-            ));
-        }
+        let verified_git_dir = self.resolve_verified_git_dir(raw_git_dir)?;
 
         // Preflight shared-index reconciliation BEFORE mutating HEAD so conflicting staged edits
         // fail closed cleanly instead of leaving a staged reversion in `.git/index` (`CS-33`).
@@ -88,7 +78,7 @@ impl GitBackend {
 
         let temp_dir = tempfile::Builder::new()
             .prefix(".oms-selective-")
-            .tempdir_in(&contained_git_dir.absolute)
+            .tempdir_in(&verified_git_dir)
             .map_err(|error| GitToolError::io("creating isolated index directory", &error))?;
         let temp_index = temp_dir.path().join("index");
         let temp_index_str = temp_index.to_string_lossy().into_owned();

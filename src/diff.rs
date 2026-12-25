@@ -444,7 +444,9 @@ fn parse_hunk(
     ))
 }
 
-fn parse_hunk_header(header: &str) -> Result<(usize, usize, usize, usize, String), GitToolError> {
+pub(crate) fn parse_hunk_header(
+    header: &str,
+) -> Result<(usize, usize, usize, usize, String), GitToolError> {
     let after_open = header
         .strip_prefix("@@ ")
         .ok_or_else(|| GitToolError::PatchError {
@@ -502,7 +504,7 @@ fn parse_range_pair(range: &str, header: &str) -> Result<(usize, usize), GitTool
     }
 }
 
-fn split_git_diff_header_paths(rest: &str) -> Result<(String, String), GitToolError> {
+pub(crate) fn split_git_diff_header_paths(rest: &str) -> Result<(String, String), GitToolError> {
     // Fast exact match for unquoted identical old/new paths (`a/<path> b/<path>`), including
     // paths containing spaces or even `" b/"`.
     if !rest.starts_with('"') && rest.len() >= 5 && rest.len().saturating_sub(1).is_multiple_of(2) {
@@ -602,7 +604,7 @@ fn strip_git_prefix(path: &str, prefix: &str) -> String {
     path.strip_prefix(prefix).unwrap_or(path).to_owned()
 }
 
-fn unquote_git_path(raw: &str) -> Result<String, GitToolError> {
+pub(crate) fn unquote_git_path(raw: &str) -> Result<String, GitToolError> {
     let Some(inner) = raw
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))

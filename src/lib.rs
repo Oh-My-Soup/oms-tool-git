@@ -132,9 +132,9 @@ mod manifest_tests {
         manifest.check_host_compatibility().unwrap();
         assert_eq!(manifest.module_id.as_str(), MODULE_ID);
         assert_eq!(manifest.publisher_id.as_str(), PUBLISHER_ID);
-        assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
-        assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
-        assert!(manifest.entrypoint.is_some());
+        assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+        assert_eq!(manifest.transport, ModuleTransport::StaticRust);
+        assert!(manifest.entrypoint.is_none());
 
         let limits = WireLimits::default();
         let info = handshake_info(&limits);

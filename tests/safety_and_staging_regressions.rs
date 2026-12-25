@@ -23,11 +23,12 @@ use oms_sdk::{
 use oms_tool_git::{
     AgentId, BranchAction, BranchName, CHANGELOG_FILENAME, ChangeInput, ChangeJournal,
     ChangelogCategory, ChangelogUpdate, CommandOutput, CommandRunner, CommandSpec,
-    CommitLintPolicy, CommitPlan, ConventionalMessage, ConventionalType, GitTool, GitToolConfig,
-    GitToolError, HunkSelection, HunkSpec, MAX_JOURNAL_FILE_BYTES, MultiCommitSplit,
-    OwnershipStatus, PlannedChangelogUpdate, REDACTED_SECRET_MARKER, RawCommandOutput,
-    SafeRepoPath, TokioCommandRunner, VcsBackend, VcsExecutionConfig, VcsPreference,
-    execute_multi_commit, parse_unified_diff, scrub_secrets,
+    CommitLintPolicy, CommitPlan, CommitRequest, ConventionalMessage, ConventionalType,
+    DiffRequest, GitTool, GitToolConfig, GitToolError, HunkSelection, HunkSpec,
+    MAX_JOURNAL_FILE_BYTES, MultiCommitSplit, OwnershipStatus, PlannedChangelogUpdate,
+    REDACTED_SECRET_MARKER, RawCommandOutput, SafeRepoPath, StatusRequest, TokioCommandRunner,
+    VcsBackend, VcsExecutionConfig, VcsPreference, execute_multi_commit, parse_unified_diff,
+    scrub_secrets,
 };
 use serde_json::json;
 
@@ -2236,4 +2237,448 @@ async fn jj_backend_enforces_allow_force_branch_delete_policy_on_bookmark_delete
     assert_eq!(allowed_res.action, "delete");
     assert_eq!(allowed_res.branch.as_deref(), Some("feat/temp"));
     assert_eq!(allow_runner.recorded_specs().len(), 1);
+}
+
+#[tokio::test]
+async fn hostile_git_config_filters_worktree_and_write_hooks_are_blocked() {
+    let outside = tempfile::tempdir().unwrap();
+    let marker_clean = outside.path().join("clean-ran.txt");
+    let marker_hook = outside.path().join("hook-ran.txt");
+    let marker_gpg = outside.path().join("gpg-ran.txt");
+    let outside_secret_dir = outside.path().join("outside-tree");
+    fs::create_dir_all(&outside_secret_dir).unwrap();
+    fs::write(outside_secret_dir.join("secret.txt"), "top-secret\n").unwrap();
+
+    // 1. Repo-scoped `filter.*.clean` must fail closed before running `status` or `diff`.
+    let filter_repo = tempfile::tempdir().unwrap();
+    init_local_git_repo(filter_repo.path());
+    fs::write(
+        filter_repo.path().join(".gitattributes"),
+        "*.txt filter=evil\n",
+    )
+    .unwrap();
+    fs::write(filter_repo.path().join("a.txt"), "initial\n").unwrap();
+    run_git_cli(filter_repo.path(), &["add", ".gitattributes", "a.txt"]);
+    run_git_cli(filter_repo.path(), &["commit", "-q", "-m", "chore: init"]);
+    let clean_posix = marker_clean.to_string_lossy().replace('\\', "/");
+    run_git_cli(
+        filter_repo.path(),
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'echo ran > \"{clean_posix}\"; cat'"),
+        ],
+    );
+    fs::write(filter_repo.path().join("a.txt"), "modified\n").unwrap();
+
+    let filter_backend = VcsBackend::detect(filter_repo.path(), VcsPreference::Auto).unwrap();
+    let status_err = filter_backend
+        .status(&StatusRequest::default(), CancelSignal::never())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        status_err,
+        GitToolError::UnsafeInput {
+            field: "git.config",
+            ..
+        }
+    ));
+    let diff_err = filter_backend
+        .diff(&DiffRequest::default(), false, CancelSignal::never())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        diff_err,
+        GitToolError::UnsafeInput {
+            field: "git.config",
+            ..
+        }
+    ));
+    assert!(
+        !marker_clean.exists(),
+        "hostile filter.evil.clean MUST NOT execute during status or diff"
+    );
+
+    // 2. Repo-scoped `core.worktree` escape and `merge.*.driver` must fail closed.
+    let wt_repo = tempfile::tempdir().unwrap();
+    init_local_git_repo(wt_repo.path());
+    run_git_cli(
+        wt_repo.path(),
+        &[
+            "config",
+            "core.worktree",
+            outside_secret_dir.to_str().unwrap(),
+        ],
+    );
+    let wt_backend = VcsBackend::detect(wt_repo.path(), VcsPreference::Auto).unwrap();
+    assert!(matches!(
+        wt_backend
+            .status(&StatusRequest::default(), CancelSignal::never())
+            .await,
+        Err(GitToolError::UnsafeInput {
+            field: "git.config",
+            ..
+        })
+    ));
+
+    let merge_repo = tempfile::tempdir().unwrap();
+    init_local_git_repo(merge_repo.path());
+    run_git_cli(merge_repo.path(), &["config", "merge.evil.driver", "true"]);
+    let merge_backend = VcsBackend::detect(merge_repo.path(), VcsPreference::Auto).unwrap();
+    assert!(matches!(
+        merge_backend
+            .status(&StatusRequest::default(), CancelSignal::never())
+            .await,
+        Err(GitToolError::UnsafeInput {
+            field: "git.config",
+            ..
+        })
+    ));
+
+    // 3. Write operations (`commit` and `branch(Switch)`) must never run repo hooks or `gpg.program`.
+    let write_repo = tempfile::tempdir().unwrap();
+    init_local_git_repo(write_repo.path());
+    fs::write(write_repo.path().join("file.txt"), "v1\n").unwrap();
+    run_git_cli(write_repo.path(), &["add", "file.txt"]);
+    run_git_cli(write_repo.path(), &["commit", "-q", "-m", "chore: initial"]);
+    run_git_cli(write_repo.path(), &["branch", "feat/other"]);
+
+    let hook_posix = marker_hook.to_string_lossy().replace('\\', "/");
+    let gpg_posix = marker_gpg.to_string_lossy().replace('\\', "/");
+    let hooks_dir = write_repo.path().join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    for hook_name in ["pre-commit", "post-commit", "post-checkout"] {
+        let hook_path = hooks_dir.join(hook_name);
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\necho ran > \"{hook_posix}\"\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let fake_gpg = outside.path().join("fake-gpg.sh");
+    fs::write(
+        &fake_gpg,
+        format!("#!/bin/sh\necho ran > \"{gpg_posix}\"\nexit 1\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run_git_cli(write_repo.path(), &["config", "commit.gpgSign", "true"]);
+    run_git_cli(
+        write_repo.path(),
+        &["config", "gpg.program", fake_gpg.to_str().unwrap()],
+    );
+
+    let write_backend = VcsBackend::detect(write_repo.path(), VcsPreference::Auto).unwrap();
+    fs::write(write_repo.path().join("file.txt"), "v2\n").unwrap();
+    write_backend
+        .stage_paths(
+            &[SafeRepoPath::parse("file.txt").unwrap()],
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    write_backend
+        .commit(
+            &CommitRequest {
+                message: "feat: commit without hooks or gpg".to_owned(),
+                author: None,
+                allow_empty: false,
+                amend: false,
+                no_verify: false,
+                paths: Vec::new(),
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    write_backend
+        .branch(
+            &BranchAction::Switch {
+                name: BranchName::parse("feat/other").unwrap(),
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !marker_hook.exists(),
+        "repo hooks MUST NOT execute during commit or branch switch"
+    );
+    assert!(
+        !marker_gpg.exists(),
+        "repo gpg.program MUST NOT execute when commit.gpgSign is forced off"
+    );
+}
+
+#[tokio::test]
+async fn stage_patch_and_commit_isolated_patch_reject_symlinks_metadata_paths_and_smuggled_headers()
+{
+    let dir = tempfile::tempdir().unwrap();
+    init_local_git_repo(dir.path());
+    fs::write(dir.path().join("ok.txt"), "line1\n").unwrap();
+    run_git_cli(dir.path(), &["add", "ok.txt"]);
+    run_git_cli(dir.path(), &["commit", "-q", "-m", "chore: initial"]);
+
+    let backend = VcsBackend::detect(dir.path(), VcsPreference::Auto).unwrap();
+    let commit_req = CommitRequest {
+        message: "feat: should reject unsafe patch".to_owned(),
+        author: None,
+        allow_empty: false,
+        amend: false,
+        no_verify: true,
+        paths: Vec::new(),
+    };
+
+    let symlink_patch = "\
+diff --git a/evil_link b/evil_link
+new file mode 120000
+index 0000000..1111111
+--- /dev/null
++++ b/evil_link
+@@ -0,0 +1 @@
++/etc/passwd
+\\ No newline at end of file
+";
+    let git_meta_patch = "\
+diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit
+new file mode 100755
+index 0000000..1111111
+--- /dev/null
++++ b/.git/hooks/pre-commit
+@@ -0,0 +1 @@
++#!/bin/sh
+";
+    let traversal_patch = "\
+diff --git a/../escape.txt b/../escape.txt
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/../escape.txt
+@@ -0,0 +1 @@
++escaped
+";
+    let leading_headerless_patch = "\
+--- /dev/null
++++ b/.git/pwn
+@@ -0,0 +1 @@
++pwn
+diff --git a/ok.txt b/ok.txt
+index 0000000..1111111 100644
+--- a/ok.txt
++++ b/ok.txt
+@@ -1 +1 @@
+-line1
++line2
+";
+    let trailing_smuggled_patch = "\
+diff --git a/ok.txt b/ok.txt
+index 0000000..1111111 100644
+--- a/ok.txt
++++ b/ok.txt
+@@ -1 +1 @@
+-line1
++line2
+--- /dev/null
++++ b/.git/smuggled
+@@ -0,0 +1 @@
++pwn
+";
+    let binary_patch = "\
+diff --git a/bin.dat b/bin.dat
+new file mode 100644
+index 0000000..1111111
+GIT binary patch
+literal 1
+IcmZQz0000100001
+
+literal 0
+HcmV?d00001
+";
+
+    for unsafe_patch in [
+        symlink_patch,
+        git_meta_patch,
+        traversal_patch,
+        leading_headerless_patch,
+        trailing_smuggled_patch,
+        binary_patch,
+    ] {
+        assert!(
+            backend
+                .stage_patch(unsafe_patch, CancelSignal::never())
+                .await
+                .is_err(),
+            "stage_patch must reject unsafe patch:\n{unsafe_patch}"
+        );
+        assert!(
+            backend
+                .commit_isolated_patch(unsafe_patch, &commit_req, CancelSignal::never())
+                .await
+                .is_err(),
+            "commit_isolated_patch must reject unsafe patch:\n{unsafe_patch}"
+        );
+    }
+
+    // Positive control (`CS-53`): a clean unified patch for a normal file succeeds.
+    fs::write(dir.path().join("ok.txt"), "line1\nline2\n").unwrap();
+    let good_diff = backend
+        .diff(&DiffRequest::default(), false, CancelSignal::never())
+        .await
+        .unwrap();
+    let committed = backend
+        .commit_isolated_patch(
+            &good_diff.raw_diff,
+            &CommitRequest {
+                message: "feat: apply validated patch".to_owned(),
+                ..commit_req
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.files, vec!["ok.txt".to_owned()]);
+}
+
+#[tokio::test]
+async fn isolated_selective_commit_succeeds_in_linked_git_worktree_and_rejects_forged_git_pointer()
+{
+    let primary = tempfile::tempdir().unwrap();
+    init_local_git_repo(primary.path());
+    fs::write(primary.path().join("alpha.txt"), "a1\n").unwrap();
+    fs::write(primary.path().join("beta.txt"), "b1\n").unwrap();
+    run_git_cli(primary.path(), &["add", "alpha.txt", "beta.txt"]);
+    run_git_cli(primary.path(), &["commit", "-q", "-m", "chore: initial"]);
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let linked_wt = wt_parent.path().join("linked-wt");
+    run_git_cli(
+        primary.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/linked-isolated",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+
+    fs::write(linked_wt.join("alpha.txt"), "a1\na2\n").unwrap();
+    fs::write(linked_wt.join("beta.txt"), "b1\nb2\n").unwrap();
+
+    let tool = GitTool::new(GitToolConfig::new(&linked_wt)).unwrap();
+    let commit_out = tool
+        .execute(
+            invocation(json!({
+                "operation": "commit",
+                "message": "feat(wt): commit only alpha in linked worktree",
+                "selections": [
+                    { "path": "alpha.txt", "hunks": { "mode": "all" } }
+                ]
+            })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    assert!(!commit_out.is_error);
+    assert_eq!(
+        commit_out.details_json["commit"]["files"],
+        json!(["alpha.txt"])
+    );
+
+    // Unselected `beta.txt` change must remain unstaged in the linked worktree.
+    let status_out = tool
+        .execute(
+            invocation(json!({ "operation": "status" })),
+            mock_tool_context(),
+        )
+        .await
+        .unwrap();
+    let entries = status_out.details_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"], "beta.txt");
+
+    // Negative control: forged `.git` pointer targeting primary `.git` (no matching back-pointer)
+    // must fail closed with WorkspaceEscape.
+    let forged = tempfile::tempdir().unwrap();
+    fs::write(
+        forged.path().join(".git"),
+        format!("gitdir: {}\n", primary.path().join(".git").display()),
+    )
+    .unwrap();
+    let forged_backend = VcsBackend::detect(forged.path(), VcsPreference::Auto).unwrap();
+    let forged_err = forged_backend
+        .commit_isolated_patch(
+            "",
+            &CommitRequest {
+                message: "feat: should reject forged pointer".to_owned(),
+                author: None,
+                allow_empty: true,
+                amend: false,
+                no_verify: true,
+                paths: Vec::new(),
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(forged_err, GitToolError::WorkspaceEscape { .. }));
+}
+
+#[tokio::test]
+async fn diff_and_selective_staging_succeed_when_repo_sets_mnemonic_prefix_or_noprefix() {
+    for (config_key, config_val) in [("diff.mnemonicPrefix", "true"), ("diff.noprefix", "true")] {
+        let dir = tempfile::tempdir().unwrap();
+        init_local_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        run_git_cli(dir.path(), &["add", "src/lib.rs"]);
+        run_git_cli(dir.path(), &["commit", "-q", "-m", "chore: initial"]);
+        run_git_cli(dir.path(), &["config", config_key, config_val]);
+
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn v1() {}\npub fn v2() {}\n",
+        )
+        .unwrap();
+
+        let backend = VcsBackend::detect(dir.path(), VcsPreference::Auto).unwrap();
+        let diff_res = backend
+            .diff(&DiffRequest::default(), true, CancelSignal::never())
+            .await
+            .unwrap();
+        assert!(
+            diff_res
+                .raw_diff
+                .contains("diff --git a/src/lib.rs b/src/lib.rs"),
+            "expected deterministic a/ and b/ prefixes under {config_key}={config_val}, got:\n{}",
+            diff_res.raw_diff
+        );
+        let parsed = diff_res.parsed.unwrap();
+        assert!(
+            parsed.file("src/lib.rs").is_some(),
+            "parsed diff must resolve `src/lib.rs` cleanly under {config_key}={config_val}"
+        );
+
+        let staged = backend
+            .stage_hunks(
+                &[HunkSelection {
+                    path: SafeRepoPath::parse("src/lib.rs").unwrap(),
+                    hunks: HunkSpec::All,
+                }],
+                CancelSignal::never(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.staged_files, vec!["src/lib.rs".to_owned()]);
+    }
 }

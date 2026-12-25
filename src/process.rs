@@ -78,6 +78,10 @@ pub const NON_INTERACTIVE_ENV_VARS: &[(&str, &str)] = &[
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", "none"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
+    (
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    ),
     ("SSH_ASKPASS", "false"),
     ("NO_COLOR", "1"),
 ];

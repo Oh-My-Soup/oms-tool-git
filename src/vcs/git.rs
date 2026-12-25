@@ -4,6 +4,7 @@
 
 mod isolated;
 mod parse;
+mod safety_checks;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,8 +35,9 @@ use crate::{
 };
 
 /// Safe Git CLI overrides applied to every read-only invocation so hostile `.git/config`
-/// cannot execute fsmonitor daemons, hooks, external pagers, or network transports.
-const SAFE_GIT_READ_ARGS: &[&str] = &[
+/// cannot execute fsmonitor daemons, hooks, external pagers, diff drivers, submodules, or network
+/// transports, and diff prefixes stay deterministic.
+pub(super) const SAFE_GIT_READ_ARGS: &[&str] = &[
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -48,33 +50,72 @@ const SAFE_GIT_READ_ARGS: &[&str] = &[
         "core.hooksPath=/dev/null"
     },
     "-c",
+    "core.excludesFile=",
+    "-c",
+    "core.attributesFile=",
+    "-c",
     "core.pager=cat",
     "-c",
     "core.sshCommand=false",
     "-c",
     "protocol.ext.allow=never",
     "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
     "maintenance.autoDetach=false",
     "-c",
     "gc.autoDetach=false",
+    "-c",
+    "gc.auto=0",
 ];
 
-/// Safe Git CLI overrides applied to every mutating invocation.
+/// Safe Git CLI overrides applied to every mutating invocation so hostile `.git/config` cannot
+/// execute hooks, GPG signers, external diff programs, submodules, or background GC.
 const SAFE_GIT_WRITE_ARGS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.untrackedCache=false",
     "-c",
+    if cfg!(windows) {
+        "core.hooksPath=?:/none"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+    "-c",
+    "core.excludesFile=",
+    "-c",
+    "core.attributesFile=",
+    "-c",
     "core.pager=cat",
     "-c",
     "core.sshCommand=false",
     "-c",
     "protocol.ext.allow=never",
     "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
     "maintenance.autoDetach=false",
     "-c",
     "gc.autoDetach=false",
+    "-c",
+    "gc.auto=0",
 ];
 
 /// Workspace-confined Git backend powered by a hardened [`CommandRunner`].
@@ -127,6 +168,7 @@ impl GitBackend {
         max_bytes: Option<usize>,
         cancel: CancelSignal,
     ) -> Result<crate::process::CommandOutput, GitToolError> {
+        self.ensure_no_unsafe_repo_config(cancel.clone()).await?;
         let mut full_args = Vec::with_capacity(args.len().saturating_add(SAFE_GIT_READ_ARGS.len()));
         for setting in SAFE_GIT_READ_ARGS {
             full_args.push((*setting).to_owned());
@@ -145,6 +187,7 @@ impl GitBackend {
         max_bytes: Option<usize>,
         cancel: CancelSignal,
     ) -> Result<RawCommandOutput, GitToolError> {
+        self.ensure_no_unsafe_repo_config(cancel.clone()).await?;
         let mut full_args = Vec::with_capacity(args.len().saturating_add(SAFE_GIT_READ_ARGS.len()));
         for setting in SAFE_GIT_READ_ARGS {
             full_args.push((*setting).to_owned());
@@ -156,7 +199,7 @@ impl GitBackend {
         self.runner.run_raw(spec, cancel).await
     }
 
-    /// Run a mutating `git` command pinning fsmonitor, untracked-cache, and unsafe transports off.
+    /// Run a mutating `git` command pinning fsmonitor, hooks, GPG, submodules, and unsafe transports off.
     async fn run_write(
         &self,
         args: Vec<String>,
@@ -164,6 +207,7 @@ impl GitBackend {
         extra_env: Vec<(String, String)>,
         cancel: CancelSignal,
     ) -> Result<crate::process::CommandOutput, GitToolError> {
+        self.ensure_no_unsafe_repo_config(cancel.clone()).await?;
         let mut full_args =
             Vec::with_capacity(args.len().saturating_add(SAFE_GIT_WRITE_ARGS.len()));
         for setting in SAFE_GIT_WRITE_ARGS {
@@ -405,7 +449,7 @@ impl GitBackend {
         Ok(())
     }
 
-    /// Apply a unified patch directly to the Git index (`git apply --cached`).
+    /// Apply a validated unified patch directly to the Git index (`git apply --cached`).
     pub async fn stage_patch(
         &self,
         patch_text: &str,
@@ -414,6 +458,7 @@ impl GitBackend {
         if patch_text.trim().is_empty() {
             return Ok(());
         }
+        self.validate_unified_patch_safety(patch_text)?;
         let args = vec![
             "apply".to_owned(),
             "--cached".to_owned(),

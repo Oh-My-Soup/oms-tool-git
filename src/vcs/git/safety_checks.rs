@@ -8,6 +8,10 @@ use std::{
 };
 
 use oms_platform_fs_safe::WorkspaceBoundary;
+#[cfg(any(windows, test))]
+use oms_platform_fs_safe::names::is_portable_name;
+#[cfg(windows)]
+use oms_platform_fs_safe::normalize_without_parent;
 use oms_sdk::CancelSignal;
 
 use super::{GitBackend, SAFE_GIT_READ_ARGS};
@@ -104,7 +108,7 @@ impl GitBackend {
                     "resolved git directory is not a real directory inside workspace boundary",
                 ));
             }
-            return Ok(contained_git_dir.absolute);
+            return Ok(strip_windows_verbatim_prefix(&contained_git_dir.absolute));
         }
 
         verify_linked_worktree_git_dir(self.boundary.as_path(), &git_dir_candidate)
@@ -287,7 +291,7 @@ fn verify_linked_worktree_git_dir(
         ));
     }
 
-    Ok(canonical_pointer)
+    Ok(strip_windows_verbatim_prefix(&canonical_pointer))
 }
 
 fn read_bounded_utf8_file(path: &Path, context: &'static str) -> Result<String, GitToolError> {
@@ -513,4 +517,103 @@ fn validate_file_header_line(boundary: &WorkspaceBoundary, line: &str) -> Result
     Err(GitToolError::PatchError {
         message: "unsupported or unsafe header line in unified patch".to_owned(),
     })
+}
+
+/// Remove a Windows `\\?\` verbatim prefix when the plain path has identical semantics, so
+/// external `git.exe` (MSYS2/MinGW) can open temporary `GIT_INDEX_FILE` lockfiles inside
+/// verified linked-worktree admin directories (`CS-46`).
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            return PathBuf::from(strip_windows_verbatim_prefix_str(text));
+        }
+        if let Ok(normalized) = normalize_without_parent(path) {
+            return normalized;
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return raw.to_owned();
+    };
+    let (plain_prefix, tail) = if let Some(unc_rest) = rest
+        .strip_prefix("UNC\\")
+        .or_else(|| rest.strip_prefix("unc\\"))
+    {
+        let mut parts = unc_rest.splitn(3, '\\');
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+            return raw.to_owned();
+        };
+        if !is_portable_name(server) || !is_portable_name(share) {
+            return raw.to_owned();
+        }
+        let tail = parts.next().unwrap_or("");
+        (format!(r"\\{server}\{share}\"), tail)
+    } else {
+        let mut chars = rest.chars();
+        let Some(drive) = chars.next().filter(char::is_ascii_alphabetic) else {
+            return raw.to_owned();
+        };
+        let Some(tail) = chars.as_str().strip_prefix(":\\") else {
+            return raw.to_owned();
+        };
+        (format!("{drive}:\\"), tail)
+    };
+
+    if !tail.is_empty()
+        && tail
+            .split('\\')
+            .any(|segment| !segment.is_empty() && !is_portable_name(segment))
+    {
+        return raw.to_owned();
+    }
+
+    format!("{plain_prefix}{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_windows_verbatim_prefix_str;
+
+    #[test]
+    fn windows_verbatim_prefix_stripping_normalizes_drive_and_unc_paths_while_preserving_special_names()
+     {
+        for (input, expected) in [
+            (r"\\?\C:\", r"C:\"),
+            (
+                r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpFeYQZj\.git\worktrees\linked-wt",
+                r"C:\Users\runneradmin\AppData\Local\Temp\.tmpFeYQZj\.git\worktrees\linked-wt",
+            ),
+            (
+                r"\\?\UNC\server\share\repo\.git\worktrees\wt",
+                r"\\server\share\repo\.git\worktrees\wt",
+            ),
+            (r"C:\work\repo", r"C:\work\repo"),
+            (
+                r"/tmp/repo/.git/worktrees/wt",
+                r"/tmp/repo/.git/worktrees/wt",
+            ),
+        ] {
+            assert_eq!(strip_windows_verbatim_prefix_str(input), expected);
+        }
+
+        for preserved in [
+            r"\\?\C:\work\nul",
+            r"\\?\C:\work\Com1.txt",
+            r"\\?\C:\work\dir.",
+            r"\\?\C:\work \file",
+            r"\\?\C:\work\..\escape",
+            r"\\?\Volume{0a1b}\file",
+        ] {
+            assert_eq!(strip_windows_verbatim_prefix_str(preserved), preserved);
+        }
+    }
 }

@@ -3,12 +3,12 @@
 //! Exposes 8 structured operations: `status`, `diff`, `log`, `stage_hunks`, `commit`,
 //! `multi_commit`, `changelog`, and `branch`.
 
+mod redact;
 mod schema;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -18,28 +18,36 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, SchedulingClass,
     SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_platform_fs_safe::{EntryKind, WorkspaceBoundary};
 use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use self::schema::{
-    BranchOpKind, GitToolInput, build_capabilities, build_footprint, git_tool_input_schema,
-    parse_safe_paths, resolve_commit_message,
+use self::{
+    redact::{sanitize_agent_plan, sanitize_changelog_report, sanitize_diff_result},
+    schema::{
+        BranchOpKind, GitToolInput, build_capabilities, build_footprint, git_tool_input_schema,
+        parse_safe_paths, resolve_commit_message,
+    },
 };
 use crate::{
     changelog::{
-        CHANGELOG_FILENAME, ChangelogUpdate, apply_changelog_update, detect_changelog_boundaries,
+        CHANGELOG_FILENAME, ChangelogUpdate, MAX_CHANGELOG_BYTES, apply_changelog_update,
+        detect_changelog_boundaries,
     },
     conventional::{
-        CommitLintPolicy, MultiCommitSplit, execute_multi_commit, lint_commit_message_with_policy,
+        CommitLintPolicy, MultiCommitSplit, build_multi_commit_preflight_diff,
+        execute_multi_commit, lint_commit_message_with_policy,
     },
     error::{GitToolError, scrub_secrets, truncate_utf8_bytes},
-    journal::{AgentSelectivePlan, ChangeJournal},
+    journal::{AgentSelectivePlan, ChangeJournal, MAX_JOURNAL_SNAPSHOT_BYTES},
     process::{
         CommandRunner, DEFAULT_COMMAND_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES, TokioCommandRunner,
     },
-    safety::{AgentId, BranchName, RevisionSpec, SafeRepoPath, resolve_workspace_subdir},
+    safety::{
+        AgentId, BranchName, RevisionSpec, SafeRepoPath, read_confined_bytes, read_confined_utf8,
+        resolve_workspace_subdir, stat_confined_entry, write_confined_atomic,
+    },
     vcs::{
         BranchAction, CommitRequest, DEFAULT_LOG_LIMIT, DiffRequest, LogRequest, StatusRequest,
         VcsBackend, VcsExecutionConfig, VcsPreference,
@@ -255,12 +263,14 @@ impl GitTool {
                 let diff = backend
                     .diff(&request, parse_hunks.unwrap_or(true), cancel)
                     .await?;
-                let text = if diff.raw_diff.is_empty() {
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized = sanitize_diff_result(diff, cap);
+                let text = if sanitized.raw_diff.is_empty() {
                     "(no diff)".to_owned()
                 } else {
-                    self.capped_text(&diff.raw_diff)
+                    sanitized.raw_diff.clone()
                 };
-                structured_output(text, &diff)
+                structured_output(text, &sanitized)
             }
 
             GitToolInput::Log {
@@ -302,6 +312,12 @@ impl GitTool {
                 include_subagents,
                 fail_on_entangled,
             } => {
+                if agent_id.is_some() && !selections.is_empty() {
+                    return Err(GitToolError::unsafe_input(
+                        "selections",
+                        "`selections` and `agent_id` are mutually exclusive; provide either explicit hunk selections or an `agent_id` scope",
+                    ));
+                }
                 let _emit = ctx
                     .progress
                     .emit("staging selected hunks", None, None)
@@ -328,7 +344,9 @@ impl GitTool {
                         plan.untouched_other_paths.len(),
                         plan.entangled_paths.len()
                     );
-                    return structured_output(self.capped_text(&text), &plan);
+                    let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                    let sanitized_plan = sanitize_agent_plan(plan, cap);
+                    return structured_output(self.capped_text(&text), &sanitized_plan);
                 }
                 let staged = backend.stage_hunks(&selections, cancel).await?;
                 let text = format!(
@@ -356,6 +374,12 @@ impl GitTool {
                 no_verify,
                 author,
             } => {
+                if agent_id.is_some() && !selections.is_empty() {
+                    return Err(GitToolError::unsafe_input(
+                        "selections",
+                        "`selections` and `agent_id` are mutually exclusive; provide either explicit hunk selections or an `agent_id` scope",
+                    ));
+                }
                 let _emit = ctx.progress.emit("creating VCS commit", None, None).await;
                 let backend = self.open_backend(working_subdir.as_deref())?;
                 let rendered_message =
@@ -445,6 +469,9 @@ impl GitTool {
                     .progress
                     .emit("planning/executing multi-commit split", None, None)
                     .await;
+                if let Some(auth) = &author {
+                    auth.validate()?;
+                }
                 let backend = self.open_backend(working_subdir.as_deref())?;
                 let split = if let Some(explicit_plan) = plan {
                     explicit_plan
@@ -464,9 +491,10 @@ impl GitTool {
                 };
 
                 if dry_run.unwrap_or(false) {
-                    let diff = backend.diff(&DiffRequest::default(), true, cancel).await?;
+                    let preflight_diff =
+                        build_multi_commit_preflight_diff(&backend, &split, cancel).await?;
                     let order =
-                        split.validate_and_order(self.lint_policy(), diff.parsed.as_ref())?;
+                        split.validate_and_order(self.lint_policy(), Some(&preflight_diff))?;
                     let text = format!(
                         "validated multi-commit plan ({} commits, dry_run=true)",
                         order.len()
@@ -528,19 +556,24 @@ impl GitTool {
                         SafeRepoPath::parse(CHANGELOG_FILENAME)?
                     }
                 };
-                let contained = backend
-                    .boundary()
-                    .resolve(Path::new(target_path.as_str()))?;
-                let current_content = fs::read_to_string(&contained.absolute)
-                    .map_err(|error| GitToolError::io("reading CHANGELOG.md", &error))?;
+                let current_content = read_confined_utf8(
+                    backend.boundary().as_path(),
+                    &target_path,
+                    MAX_CHANGELOG_BYTES,
+                    "changelog_bytes",
+                )?;
                 let update = ChangelogUpdate {
                     additions: entries,
                     deletions,
                 };
                 let report = apply_changelog_update(&current_content, &target_path, &update)?;
                 if !dry_run.unwrap_or(false) && report.changed {
-                    fs::write(&contained.absolute, &report.rendered)
-                        .map_err(|error| GitToolError::io("writing CHANGELOG.md", &error))?;
+                    write_confined_atomic(
+                        backend.boundary().as_path(),
+                        &target_path,
+                        report.rendered.as_bytes(),
+                        false,
+                    )?;
                     if stage.unwrap_or(false) {
                         backend
                             .stage_paths(std::slice::from_ref(&target_path), cancel)
@@ -555,7 +588,9 @@ impl GitTool {
                     report.changed,
                     dry_run.unwrap_or(false)
                 );
-                structured_output(self.capped_text(&text), &report)
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_report = sanitize_changelog_report(report, cap);
+                structured_output(self.capped_text(&text), &sanitized_report)
             }
 
             GitToolInput::Branch {
@@ -653,34 +688,79 @@ impl GitTool {
             )
             .await?;
 
-        let mut candidate_paths = BTreeSet::new();
-        for touched in journal.touched_paths_for_scope(&scope)? {
-            candidate_paths.insert(touched);
-        }
+        let touched_paths: BTreeSet<SafeRepoPath> = journal
+            .touched_paths_for_scope(&scope)?
+            .into_iter()
+            .collect();
+
+        // Untouched paths in `git status` belong strictly to other actors (developers / peer
+        // agents) — NEVER open or read them so unrelated binary/large/symlink files cannot abort
+        // the agent's selective commit!
+        let mut extra_untouched: BTreeSet<SafeRepoPath> = BTreeSet::new();
         for entry in &status.entries {
             if let Ok(safe) = SafeRepoPath::parse(&entry.path) {
-                candidate_paths.insert(safe);
+                if !touched_paths.contains(&safe) {
+                    extra_untouched.insert(safe);
+                }
             }
         }
 
         let mut file_states = BTreeMap::new();
-        for path in candidate_paths {
+        for path in touched_paths {
             let head_content = backend.read_head_file(&path, cancel.clone()).await?;
-            let contained = backend.boundary().resolve(Path::new(path.as_str()))?;
-            let work_content = if contained.absolute.is_file() {
-                Some(
-                    fs::read_to_string(&contained.absolute)
-                        .map_err(|error| GitToolError::io("reading worktree file", &error))?,
-                )
-            } else {
-                None
+            let work_content = match stat_confined_entry(backend.boundary().as_path(), &path)? {
+                None => None,
+                Some(info) if info.kind == EntryKind::File => {
+                    let bytes = match read_confined_bytes(
+                        backend.boundary().as_path(),
+                        &path,
+                        MAX_JOURNAL_SNAPSHOT_BYTES,
+                        "journal_worktree_bytes",
+                    ) {
+                        Ok(raw) => raw,
+                        Err(GitToolError::LimitExceeded { limit, .. }) => {
+                            return Err(GitToolError::StagingConflict {
+                                message: format!(
+                                    "`{path}` exceeds max journal snapshot size ({limit} bytes); stage whole file explicitly"
+                                ),
+                            });
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    let text =
+                        String::from_utf8(bytes).map_err(|_| GitToolError::StagingConflict {
+                            message: format!(
+                                "`{path}` is a binary file; stage whole file explicitly"
+                            ),
+                        })?;
+                    Some(text)
+                }
+                Some(info) if info.kind == EntryKind::Symlink => {
+                    return Err(GitToolError::workspace_escape(format!(
+                        "symlink blocked while planning agent commit for `{path}`"
+                    )));
+                }
+                Some(_) => {
+                    return Err(GitToolError::StagingConflict {
+                        message: format!(
+                            "`{path}` is not a regular file; stage whole file explicitly"
+                        ),
+                    });
+                }
             };
             if head_content != work_content {
                 file_states.insert(path, (head_content, work_content));
             }
         }
 
-        journal.build_selective_plan(&scope, &file_states, fail_on_entangled)
+        let mut plan = journal.build_selective_plan(&scope, &file_states, fail_on_entangled)?;
+        if !extra_untouched.is_empty() {
+            let mut merged_untouched: BTreeSet<SafeRepoPath> =
+                plan.untouched_other_paths.into_iter().collect();
+            merged_untouched.extend(extra_untouched);
+            plan.untouched_other_paths = merged_untouched.into_iter().collect();
+        }
+        Ok(plan)
     }
 }
 

@@ -70,6 +70,7 @@ fn init_local_git_repo(root: &Path) {
     run_git_cli(root, &["config", "user.name", "OMS Test"]);
     run_git_cli(root, &["config", "user.email", "oms-test@example.com"]);
     run_git_cli(root, &["config", "commit.gpgsign", "false"]);
+    run_git_cli(root, &["config", "core.autocrlf", "false"]);
 }
 
 fn mock_tool_context() -> ToolExecutionContext {
@@ -1085,8 +1086,7 @@ fn jj_command_builders_emit_hardened_flags_and_reject_git_only_staged_diff() {
             "--no-pager",
             "--color=never",
             "commit",
-            "-m",
-            "feat(jj): commit selected file",
+            "--message=feat(jj): commit selected file",
             "--",
             "src/vcs/jj.rs",
         ]

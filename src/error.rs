@@ -3,7 +3,7 @@
 use std::fmt;
 
 use oms_contracts::ContractError;
-use oms_platform_fs_safe::WorkspacePathError;
+use oms_platform_fs_safe::{FsSafeError, WorkspacePathError};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
@@ -220,6 +220,28 @@ impl From<WorkspacePathError> for GitToolError {
     }
 }
 
+impl From<FsSafeError> for GitToolError {
+    fn from(error: FsSafeError) -> Self {
+        match error {
+            FsSafeError::SymlinkBlocked { .. }
+            | FsSafeError::PathEscape { .. }
+            | FsSafeError::PathTraversal { .. }
+            | FsSafeError::AbsolutePathNotAllowed { .. }
+            | FsSafeError::ReservedMetadataPath { .. } => Self::WorkspaceEscape {
+                reason: scrub_secrets(&error.to_string()),
+            },
+            FsSafeError::InvalidPath { .. } => Self::UnsafeInput {
+                field: "path",
+                reason: scrub_secrets(&error.to_string()),
+            },
+            other => Self::Io {
+                context: "confined filesystem access",
+                message: scrub_secrets(&other.to_string()),
+            },
+        }
+    }
+}
+
 /// Scrub URL userinfo credentials, authorization headers, and common VCS tokens from `input`.
 ///
 /// Guarantees that sensitive tokens echoed in subprocess stderr, git remote URLs, or error
@@ -255,21 +277,48 @@ fn scrub_url_userinfo(input: &str) -> String {
         let Some(prefix) = cursor.get(..after_scheme_idx) else {
             break;
         };
+        let has_valid_scheme = cursor
+            .get(..scheme_pos)
+            .and_then(|before| {
+                before
+                    .rsplit(|character: char| {
+                        !(character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
+                    })
+                    .next()
+            })
+            .is_some_and(|scheme| {
+                !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_alphabetic())
+            });
         output.push_str(prefix);
         let Some(rest) = cursor.get(after_scheme_idx..) else {
             cursor = "";
             break;
         };
+        if !has_valid_scheme {
+            cursor = rest;
+            continue;
+        }
         let authority_end = rest
             .find(|character: char| {
-                character.is_whitespace() || matches!(character, '/' | '?' | '#' | '\'' | '"' | '>')
+                character.is_whitespace()
+                    || matches!(
+                        character,
+                        '/' | '?' | '#' | '\'' | '"' | '>' | ')' | ']' | '}'
+                    )
             })
             .unwrap_or(rest.len());
         let authority = rest.get(..authority_end).unwrap_or_default();
         if let Some(at_pos) = authority.rfind('@') {
-            output.push_str(REDACTED_SECRET_MARKER);
-            let host_start = at_pos;
-            output.push_str(authority.get(host_start..).unwrap_or_default());
+            if at_pos > 0 {
+                output.push_str(REDACTED_SECRET_MARKER);
+                output.push_str(authority.get(at_pos..).unwrap_or_default());
+            } else {
+                output.push_str(authority);
+            }
         } else {
             output.push_str(authority);
         }
@@ -279,16 +328,195 @@ fn scrub_url_userinfo(input: &str) -> String {
     output
 }
 
-/// Replace `Bearer <token>` and `Basic <token>` header values with `[REDACTED]`.
-fn scrub_auth_headers(input: &str) -> String {
-    let mut current = input.to_owned();
-    for scheme in ["Bearer ", "bearer ", "Basic ", "basic ", "token ", "Token "] {
-        current = replace_prefixed_token(&current, scheme, true);
+/// Returns `true` when `preceding` (the byte immediately before a candidate match, if any)
+/// forms a clean token boundary rather than the middle of an identifier or hyphenated word.
+fn is_preceding_boundary(preceding: Option<char>) -> bool {
+    match preceding {
+        None => true,
+        Some(character) => !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
     }
-    current
 }
 
-/// Replace well-known personal access token / API secret prefixes with `[REDACTED]`.
+/// Returns `true` when `following` (the char immediately after a candidate match, if any)
+/// ends the token rather than continuing an identifier.
+fn is_following_boundary(following: Option<char>) -> bool {
+    match following {
+        None => true,
+        Some(character) => !(character.is_ascii_alphanumeric() || character == '_'),
+    }
+}
+
+fn token_end_index(text: &str) -> usize {
+    text.find(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '\'' | '"' | ',' | ';' | ')' | ']' | '}' | '>' | '@'
+            )
+    })
+    .unwrap_or(text.len())
+}
+
+fn looks_like_bearer_secret(token: &str) -> bool {
+    if token.len() < 8 {
+        return false;
+    }
+    if !token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
+    }) {
+        return false;
+    }
+    let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
+    let has_strong_punct = token
+        .bytes()
+        .any(|byte| matches!(byte, b'.' | b'_' | b'+' | b'/' | b'='));
+    let has_non_initial_upper = token.bytes().skip(1).any(|byte| byte.is_ascii_uppercase());
+    has_digit || has_strong_punct || has_non_initial_upper || token.len() >= 20
+}
+
+fn looks_like_basic_base64_secret(token: &str) -> bool {
+    if token.len() < 8 {
+        return false;
+    }
+    if !token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+    }) {
+        return false;
+    }
+    let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
+    let has_b64_punct = token.bytes().any(|byte| matches!(byte, b'+' | b'/' | b'='));
+    let has_non_initial_upper = token.bytes().skip(1).any(|byte| byte.is_ascii_uppercase());
+    has_digit || has_b64_punct || has_non_initial_upper
+}
+
+/// Replace `Authorization:` / `Proxy-Authorization:` header credentials and standalone
+/// `Bearer`/`Basic` secret tokens at strict word boundaries (`CS-55`).
+fn scrub_auth_headers(input: &str) -> String {
+    let after_header_lines = scrub_authorization_header_values(input);
+    let after_bearer =
+        scrub_standalone_scheme(&after_header_lines, "bearer", looks_like_bearer_secret);
+    scrub_standalone_scheme(&after_bearer, "basic", looks_like_basic_base64_secret)
+}
+
+fn scrub_authorization_header_values(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut byte_pos = 0usize;
+
+    while byte_pos < input.len() {
+        let Some(lower_rest) = lower.get(byte_pos..) else {
+            break;
+        };
+        let next_proxy = lower_rest.find("proxy-authorization:");
+        let next_auth = lower_rest.find("authorization:");
+        let chosen = match (next_proxy, next_auth) {
+            (Some(proxy_off), Some(auth_off)) if proxy_off <= auth_off => {
+                Some((proxy_off, "proxy-authorization:".len()))
+            }
+            (Some(proxy_off), None) => Some((proxy_off, "proxy-authorization:".len())),
+            (_, Some(auth_off)) => Some((auth_off, "authorization:".len())),
+            (None, None) => None,
+        };
+        let Some((rel_offset, header_len)) = chosen else {
+            output.push_str(input.get(byte_pos..).unwrap_or_default());
+            break;
+        };
+
+        let abs_start = byte_pos.saturating_add(rel_offset);
+        let preceding = input
+            .get(..abs_start)
+            .and_then(|before| before.chars().next_back());
+        let after_colon = abs_start.saturating_add(header_len);
+
+        if !is_preceding_boundary(preceding) {
+            output.push_str(input.get(byte_pos..after_colon).unwrap_or_default());
+            byte_pos = after_colon;
+            continue;
+        }
+
+        let after_colon_slice = input.get(after_colon..).unwrap_or_default();
+        let ws_len = after_colon_slice
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let scheme_start = after_colon.saturating_add(ws_len);
+        let lower_after_ws = lower.get(scheme_start..).unwrap_or_default();
+
+        let matched_scheme_len = ["bearer", "basic", "token"].iter().find_map(|scheme| {
+            lower_after_ws
+                .strip_prefix(scheme)
+                .filter(|tail| tail.starts_with(' ') || tail.starts_with('\t'))
+                .map(|_| scheme.len())
+        });
+
+        if let Some(scheme_len) = matched_scheme_len {
+            let after_scheme = scheme_start.saturating_add(scheme_len);
+            let after_scheme_slice = input.get(after_scheme..).unwrap_or_default();
+            let gap_len = after_scheme_slice
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+            let token_start = after_scheme.saturating_add(gap_len);
+            let token_slice = input.get(token_start..).unwrap_or_default();
+            let tok_len = token_end_index(token_slice);
+            if tok_len >= 4 {
+                output.push_str(input.get(byte_pos..token_start).unwrap_or_default());
+                output.push_str(REDACTED_SECRET_MARKER);
+                byte_pos = token_start.saturating_add(tok_len);
+                continue;
+            }
+        }
+
+        output.push_str(input.get(byte_pos..after_colon).unwrap_or_default());
+        byte_pos = after_colon;
+    }
+
+    output
+}
+
+fn scrub_standalone_scheme(input: &str, scheme_lower: &str, predicate: fn(&str) -> bool) -> String {
+    let mut output = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut byte_pos = 0usize;
+
+    while byte_pos < input.len() {
+        let Some(lower_rest) = lower.get(byte_pos..) else {
+            break;
+        };
+        let Some(rel_idx) = lower_rest.find(scheme_lower) else {
+            output.push_str(input.get(byte_pos..).unwrap_or_default());
+            break;
+        };
+        let abs_start = byte_pos.saturating_add(rel_idx);
+        let after_scheme = abs_start.saturating_add(scheme_lower.len());
+        let preceding = input
+            .get(..abs_start)
+            .and_then(|before| before.chars().next_back());
+        let after_slice = input.get(after_scheme..).unwrap_or_default();
+
+        if is_preceding_boundary(preceding) && after_slice.starts_with(' ') {
+            let token_start = after_scheme.saturating_add(1);
+            let token_slice = input.get(token_start..).unwrap_or_default();
+            let tok_len = token_end_index(token_slice);
+            let candidate = token_slice.get(..tok_len).unwrap_or_default();
+            if candidate != REDACTED_SECRET_MARKER && predicate(candidate) {
+                output.push_str(input.get(byte_pos..token_start).unwrap_or_default());
+                output.push_str(REDACTED_SECRET_MARKER);
+                byte_pos = token_start.saturating_add(tok_len);
+                continue;
+            }
+        }
+
+        output.push_str(input.get(byte_pos..after_scheme).unwrap_or_default());
+        byte_pos = after_scheme;
+    }
+
+    output
+}
+
+/// Replace well-known personal access token / API secret prefixes with `[REDACTED]`
+/// only when anchored at a token boundary and matching realistic secret syntax (`CS-55`).
 fn scrub_known_token_prefixes(input: &str) -> String {
     let mut current = input.to_owned();
     for prefix in [
@@ -299,42 +527,122 @@ fn scrub_known_token_prefixes(input: &str) -> String {
         "ghr_",
         "github_pat_",
         "glpat-",
-        "sk-",
-        "AKIA",
+        "xoxb-",
+        "xoxp-",
         "x-access-token:",
     ] {
-        current = replace_prefixed_token(&current, prefix, false);
+        current = replace_bounded_prefixed_token(&current, prefix, is_standard_pat_payload);
+    }
+    current = replace_bounded_prefixed_token(&current, "sk-", is_sk_secret_payload);
+    for aws_prefix in ["AKIA", "ASIA"] {
+        current = replace_bounded_aws_key(&current, aws_prefix);
     }
     current
 }
 
-fn replace_prefixed_token(input: &str, prefix: &str, keep_prefix: bool) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = input;
-    while let Some(found_idx) = cursor.find(prefix) {
-        output.push_str(cursor.get(..found_idx).unwrap_or_default());
-        let after_prefix_idx = found_idx.saturating_add(prefix.len());
-        let rest = cursor.get(after_prefix_idx..).unwrap_or_default();
-        let token_len = rest
-            .find(|character: char| {
-                character.is_whitespace()
-                    || matches!(
-                        character,
-                        '\'' | '"' | ',' | ';' | ')' | ']' | '}' | '>' | '@'
-                    )
-            })
-            .unwrap_or(rest.len());
-        if token_len >= 4 {
-            if keep_prefix {
-                output.push_str(prefix);
-            }
-            output.push_str(REDACTED_SECRET_MARKER);
-            cursor = rest.get(token_len..).unwrap_or_default();
-        } else {
-            output.push_str(prefix);
-            cursor = rest;
-        }
+fn is_standard_pat_payload(payload: &str) -> bool {
+    payload.len() >= 8
+        && payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn is_sk_secret_payload(payload: &str) -> bool {
+    if payload.len() < 12 {
+        return false;
     }
-    output.push_str(cursor);
+    if !payload
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return false;
+    }
+    let has_digit = payload.bytes().any(|byte| byte.is_ascii_digit());
+    has_digit || payload.len() >= 20
+}
+
+fn replace_bounded_prefixed_token(
+    input: &str,
+    prefix: &str,
+    payload_matches: fn(&str) -> bool,
+) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut byte_pos = 0usize;
+
+    while byte_pos < input.len() {
+        let Some(rest) = input.get(byte_pos..) else {
+            break;
+        };
+        let Some(rel_idx) = rest.find(prefix) else {
+            output.push_str(rest);
+            break;
+        };
+        let abs_start = byte_pos.saturating_add(rel_idx);
+        let after_prefix = abs_start.saturating_add(prefix.len());
+        let preceding = input
+            .get(..abs_start)
+            .and_then(|before| before.chars().next_back());
+
+        if is_preceding_boundary(preceding) {
+            let payload_slice = input.get(after_prefix..).unwrap_or_default();
+            let payload_len = token_end_index(payload_slice);
+            let payload = payload_slice.get(..payload_len).unwrap_or_default();
+            if payload_matches(payload) {
+                output.push_str(input.get(byte_pos..abs_start).unwrap_or_default());
+                output.push_str(REDACTED_SECRET_MARKER);
+                byte_pos = after_prefix.saturating_add(payload_len);
+                continue;
+            }
+        }
+
+        output.push_str(input.get(byte_pos..after_prefix).unwrap_or_default());
+        byte_pos = after_prefix;
+    }
+
+    output
+}
+
+fn replace_bounded_aws_key(input: &str, prefix: &str) -> String {
+    const AWS_KEY_SUFFIX_LEN: usize = 16;
+
+    let mut output = String::with_capacity(input.len());
+    let mut byte_pos = 0usize;
+
+    while byte_pos < input.len() {
+        let Some(rest) = input.get(byte_pos..) else {
+            break;
+        };
+        let Some(rel_idx) = rest.find(prefix) else {
+            output.push_str(rest);
+            break;
+        };
+        let abs_start = byte_pos.saturating_add(rel_idx);
+        let after_prefix = abs_start.saturating_add(prefix.len());
+        let preceding = input
+            .get(..abs_start)
+            .and_then(|before| before.chars().next_back());
+
+        if is_preceding_boundary(preceding) {
+            let suffix_end = after_prefix.saturating_add(AWS_KEY_SUFFIX_LEN);
+            if let Some(suffix) = input.get(after_prefix..suffix_end) {
+                let following = input.get(suffix_end..).and_then(|tail| tail.chars().next());
+                if suffix.len() == AWS_KEY_SUFFIX_LEN
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                    && is_following_boundary(following)
+                {
+                    output.push_str(input.get(byte_pos..abs_start).unwrap_or_default());
+                    output.push_str(REDACTED_SECRET_MARKER);
+                    byte_pos = suffix_end;
+                    continue;
+                }
+            }
+        }
+
+        output.push_str(input.get(byte_pos..after_prefix).unwrap_or_default());
+        byte_pos = after_prefix;
+    }
+
     output
 }

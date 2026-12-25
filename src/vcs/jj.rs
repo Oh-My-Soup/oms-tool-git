@@ -134,22 +134,36 @@ pub fn build_jj_log_args(request: &LogRequest) -> Vec<String> {
 
 /// Build hardened `jj commit` (or `jj describe` when `amend == true`) arguments.
 ///
-/// Validates the commit message and appends `-- <paths...>` for path-selective commits so
-/// unrelated modified files stay in `@`.
+/// Validates the commit message and optional author, passes `--message=<msg>` inline so
+/// leading `-` messages can never be misinterpreted as CLI flags, propagates `request.author`
+/// via `--config=user.name=...` / `--config=user.email=...`, refuses `amend` combined with
+/// path filters fail-closed (`CS-34`), and appends `-- <paths...>` for path-selective commits.
 pub fn build_jj_commit_args(request: &CommitRequest) -> Result<Vec<String>, GitToolError> {
     validate_commit_message_bytes(&request.message)?;
-    if let Some(author) = &request.author {
-        author.validate()?;
+    if request.amend && !request.paths.is_empty() {
+        return Err(GitToolError::UnsupportedOperation {
+            operation: "amend_with_paths",
+            backend: "jj",
+        });
     }
     let mut args = vec!["--no-pager".to_owned(), "--color=never".to_owned()];
+    if let Some(author) = &request.author {
+        author.validate()?;
+        let encoded_name = serde_json::to_string(&author.name).map_err(|error| {
+            GitToolError::unsafe_input("author.name", format!("encoding author name: {error}"))
+        })?;
+        let encoded_email = serde_json::to_string(&author.email).map_err(|error| {
+            GitToolError::unsafe_input("author.email", format!("encoding author email: {error}"))
+        })?;
+        args.push(format!("--config=user.name={encoded_name}"));
+        args.push(format!("--config=user.email={encoded_email}"));
+    }
     if request.amend {
         args.push("describe".to_owned());
-        args.push("-m".to_owned());
-        args.push(request.message.clone());
+        args.push(format!("--message={}", request.message));
     } else {
         args.push("commit".to_owned());
-        args.push("-m".to_owned());
-        args.push(request.message.clone());
+        args.push(format!("--message={}", request.message));
         if !request.paths.is_empty() {
             args.push("--".to_owned());
             for path in &request.paths {
@@ -463,9 +477,23 @@ impl JjBackend {
         max_bytes: Option<usize>,
         cancel: CancelSignal,
     ) -> Result<crate::process::CommandOutput, GitToolError> {
-        let spec = CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), args)
+        self.run_jj_with_env(args, Vec::new(), max_bytes, cancel)
+            .await
+    }
+
+    async fn run_jj_with_env(
+        &self,
+        args: Vec<String>,
+        extra_env: Vec<(String, String)>,
+        max_bytes: Option<usize>,
+        cancel: CancelSignal,
+    ) -> Result<crate::process::CommandOutput, GitToolError> {
+        let mut spec = CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), args)
             .with_timeout(self.config.timeout)
             .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
+        for (env_key, env_value) in extra_env {
+            spec = spec.with_env(env_key, env_value);
+        }
         self.runner.run(spec, cancel).await
     }
 
@@ -500,7 +528,7 @@ impl JjBackend {
             .await?
             .into_checked("jj")?;
         Ok(DiffResult {
-            raw_diff: scrub_secrets(&output.stdout),
+            raw_diff: output.stdout,
             truncated: output.stdout_truncated,
             parsed: None,
         })
@@ -552,8 +580,13 @@ impl JjBackend {
     ) -> Result<CommitResult, GitToolError> {
         self.verify_paths_in_workspace(&request.paths)?;
         let args = build_jj_commit_args(request)?;
+        let mut extra_env = Vec::new();
+        if let Some(author) = &request.author {
+            extra_env.push(("JJ_USER".to_owned(), author.name.clone()));
+            extra_env.push(("JJ_EMAIL".to_owned(), author.email.clone()));
+        }
         let _ = self
-            .run_jj(args, None, cancel.clone())
+            .run_jj_with_env(args, extra_env, None, cancel.clone())
             .await?
             .into_checked("jj")?;
 
@@ -580,15 +613,21 @@ impl JjBackend {
             .trim()
             .to_owned();
 
+        let files = if request.amend {
+            Vec::new()
+        } else {
+            request
+                .paths
+                .iter()
+                .map(|path| path.as_str().to_owned())
+                .collect()
+        };
+
         Ok(CommitResult {
             backend: VcsKind::Jj,
             oid: latest.map(|entry| entry.oid),
             subject,
-            files: request
-                .paths
-                .iter()
-                .map(|path| path.as_str().to_owned())
-                .collect(),
+            files,
         })
     }
 

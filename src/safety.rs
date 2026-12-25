@@ -12,7 +12,9 @@ use std::{
 };
 
 use oms_contracts::RelativeResourcePath;
-use oms_platform_fs_safe::{ContainedPath, WorkspaceBoundary, check_path_text};
+use oms_platform_fs_safe::{
+    ConfinedRoot, ContainedPath, DirEntryInfo, FsSafeError, WorkspaceBoundary, check_path_text,
+};
 use oms_sdk::is_bidi_control;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -229,53 +231,30 @@ impl RevisionSpec {
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, GitToolError> {
         let value = raw.as_ref();
         validate_non_flag_token("revision", value, MAX_REVISION_SPEC_LEN)?;
-        if value.chars().any(char::is_whitespace) {
-            return Err(GitToolError::unsafe_input(
-                "revision",
-                "whitespace is forbidden in revision specs",
-            ));
-        }
-        if value.contains('\\')
-            || value.starts_with('/')
-            || value.ends_with('/')
-            || value.contains("//")
-            || value.contains("../")
-            || value.contains("/..")
-            || value == ".."
-            || value.starts_with("..")
-            || value.ends_with("..")
-            || value.contains(':')
-            || value.contains("..") && value.contains("...")
-        {
-            // Allow `a...b` (symmetric diff) while still blocking malformed `..` traversals.
-            let is_valid_three_dot = value.split_once("...").is_some_and(|(left, right)| {
-                !left.is_empty()
-                    && !right.is_empty()
-                    && !left.contains("..")
-                    && !right.contains("..")
-                    && !left.starts_with('-')
-                    && !right.starts_with('-')
-                    && !left.contains(':')
-                    && !right.contains(':')
-                    && !left.contains('\\')
-                    && !right.contains('\\')
-            });
-            if !is_valid_three_dot {
-                return Err(GitToolError::unsafe_input(
-                    "revision",
-                    "malformed path traversal or separator in revision spec",
-                ));
-            }
-        }
         if value.chars().any(|character| {
-            matches!(
-                character,
-                ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"' | '*' | '?' | '[' | ']'
-            )
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"' | '*' | '?' | '[' | ']'
+                )
         }) {
             return Err(GitToolError::unsafe_input(
                 "revision",
-                "shell or glob metacharacters are forbidden in revision specs",
+                "whitespace, shell, or glob metacharacters are forbidden in revision specs",
+            ));
+        }
+
+        let valid_endpoints = if let Some((left, right)) = value.split_once("...") {
+            is_valid_revision_endpoint(left) && is_valid_revision_endpoint(right)
+        } else if let Some((left, right)) = value.split_once("..") {
+            is_valid_revision_endpoint(left) && is_valid_revision_endpoint(right)
+        } else {
+            is_valid_revision_endpoint(value)
+        };
+        if !valid_endpoints {
+            return Err(GitToolError::unsafe_input(
+                "revision",
+                "malformed path traversal or separator in revision spec",
             ));
         }
         Ok(Self(value.to_owned()))
@@ -383,7 +362,7 @@ impl fmt::Display for BranchName {
 }
 
 /// Validated commit author identity (`name` + `email`), refusing flag and header injection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthorIdentity {
     /// Display name (e.g. `"OMS"`).
     pub name: String,
@@ -396,6 +375,32 @@ impl AuthorIdentity {
     pub fn new(name: impl Into<String>, email: impl Into<String>) -> Result<Self, GitToolError> {
         let name = name.into();
         let email = email.into();
+        if name.len() > MAX_AUTHOR_FIELD_LEN {
+            return Err(GitToolError::LimitExceeded {
+                resource: "author.name",
+                actual: name.len(),
+                limit: MAX_AUTHOR_FIELD_LEN,
+            });
+        }
+        if email.len() > MAX_AUTHOR_FIELD_LEN {
+            return Err(GitToolError::LimitExceeded {
+                resource: "author.email",
+                actual: email.len(),
+                limit: MAX_AUTHOR_FIELD_LEN,
+            });
+        }
+        if contains_forbidden_control(&name) {
+            return Err(GitToolError::unsafe_input(
+                "author.name",
+                "control characters, NUL bytes, and Unicode bidi controls are forbidden",
+            ));
+        }
+        if contains_forbidden_control(&email) {
+            return Err(GitToolError::unsafe_input(
+                "author.email",
+                "control characters, NUL bytes, and Unicode bidi controls are forbidden",
+            ));
+        }
         let trimmed_name = name.trim();
         let trimmed_email = email.trim();
         validate_non_flag_token("author.name", trimmed_name, MAX_AUTHOR_FIELD_LEN)?;
@@ -422,7 +427,7 @@ impl AuthorIdentity {
         })
     }
 
-    /// Validate fields after deserialization.
+    /// Validate fields after construction or mutation.
     pub fn validate(&self) -> Result<(), GitToolError> {
         let _ = Self::new(self.name.clone(), self.email.clone())?;
         Ok(())
@@ -431,6 +436,23 @@ impl AuthorIdentity {
     /// Format as Git's `Name <email>` author string.
     pub fn format_git_author(&self) -> String {
         format!("{} <{}>", self.name, self.email)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthorIdentity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawAuthorIdentity {
+            name: String,
+            email: String,
+        }
+
+        let raw = RawAuthorIdentity::deserialize(deserializer)?;
+        Self::new(raw.name, raw.email).map_err(serde::de::Error::custom)
     }
 }
 
@@ -550,5 +572,78 @@ pub fn validate_commit_message_bytes(message: &str) -> Result<(), GitToolError> 
             "NUL, control characters, and Unicode bidi overrides are forbidden in commit messages",
         ));
     }
+    Ok(())
+}
+
+fn is_valid_revision_endpoint(endpoint: &str) -> bool {
+    !(endpoint.is_empty()
+        || endpoint.starts_with('-')
+        || endpoint.starts_with('/')
+        || endpoint.ends_with('/')
+        || endpoint.starts_with('.')
+        || endpoint.ends_with('.')
+        || endpoint.contains("//")
+        || endpoint.contains("..")
+        || endpoint.contains("/.")
+        || endpoint.contains("./")
+        || endpoint.contains('\\')
+        || endpoint.contains(':'))
+}
+
+/// Stat an entry relative to `root` via [`ConfinedRoot`] without following symlinks (`RFC-0002 §4.4.2`).
+pub(crate) fn stat_confined_entry(
+    root: &Path,
+    path: &SafeRepoPath,
+) -> Result<Option<DirEntryInfo>, GitToolError> {
+    let confined = ConfinedRoot::open(root)?;
+    match confined.stat_entry(path.as_str()) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(FsSafeError::NotFound { .. }) => Ok(None),
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// Read raw bytes from a regular file strictly beneath `root` via [`ConfinedRoot`], enforcing
+/// `max_bytes` without following symlinks (`RFC-0002 §4.4.2`, `CS-37`).
+pub(crate) fn read_confined_bytes(
+    root: &Path,
+    path: &SafeRepoPath,
+    max_bytes: usize,
+    resource: &'static str,
+) -> Result<Vec<u8>, GitToolError> {
+    let confined = ConfinedRoot::open(root)?;
+    let read = confined.read_file_bounded(path.as_str(), max_bytes)?;
+    if read.truncated {
+        return Err(GitToolError::LimitExceeded {
+            resource,
+            actual: usize::try_from(read.total_size_bytes).unwrap_or(usize::MAX),
+            limit: max_bytes,
+        });
+    }
+    Ok(read.bytes)
+}
+
+/// Read a UTF-8 regular file strictly beneath `root` via [`ConfinedRoot`] with an explicit byte cap.
+pub(crate) fn read_confined_utf8(
+    root: &Path,
+    path: &SafeRepoPath,
+    max_bytes: usize,
+    resource: &'static str,
+) -> Result<String, GitToolError> {
+    let bytes = read_confined_bytes(root, path, max_bytes, resource)?;
+    String::from_utf8(bytes).map_err(|_| GitToolError::PatchError {
+        message: format!("file `{path}` is not valid UTF-8 text"),
+    })
+}
+
+/// Atomically write a regular file strictly beneath `root` via [`ConfinedRoot`] (`RFC-0002 §4.4.2`).
+pub(crate) fn write_confined_atomic(
+    root: &Path,
+    path: &SafeRepoPath,
+    content: &[u8],
+    create_parents: bool,
+) -> Result<(), GitToolError> {
+    let confined = ConfinedRoot::open(root)?;
+    confined.write_file_atomic(path.as_str(), content, create_parents, true)?;
     Ok(())
 }

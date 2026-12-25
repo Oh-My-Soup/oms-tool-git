@@ -3,29 +3,29 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
     path::Path,
 };
 
-use oms_sdk::CancelSignal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CommitLintPolicy, CommitLintReport, ConventionalMessage, ConventionalType,
+    CommitLintPolicy, CommitLintReport, ConventionalMessage, ConventionalType, MAX_SUBJECT_CHARS,
     lint_commit_message_with_policy,
 };
 use crate::{
-    changelog::{
-        CHANGELOG_FILENAME, ChangelogUpdate, apply_changelog_update, detect_changelog_boundaries,
-    },
-    diff::{HunkSelection, HunkSpec, ParsedDiff, validate_hunk_selections},
+    changelog::ChangelogUpdate,
+    diff::{HunkSelection, HunkSpec, ParsedDiff, select_file_hunks, validate_hunk_selections},
     error::GitToolError,
-    safety::{AuthorIdentity, SafeRepoPath},
-    vcs::{CommitRequest, CommitResult, DiffRequest, VcsBackend, VcsFeature},
+    safety::SafeRepoPath,
+    vcs::CommitResult,
 };
 
 /// Maximum commits allowed inside a single [`MultiCommitSplit`] plan (`CS-37`).
 pub const MAX_SPLIT_COMMITS: usize = 64;
+
+/// Maximum characters allocated to an inferred or hinted scope during auto-splitting so the
+/// synthesized `CS-60` subject always fits within [`MAX_SUBJECT_CHARS`] (`72`).
+const MAX_AUTO_SPLIT_SCOPE_CHARS: usize = 32;
 
 /// Optional `CHANGELOG.md` update attached to a [`CommitPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,12 +135,13 @@ impl MultiCommitSplit {
             let _report = commit.validate(policy, diff)?;
         }
 
-        validate_disjoint_selections(&self.commits)?;
+        validate_disjoint_selections(&self.commits, diff)?;
         compute_dependency_order(&self.commits)
     }
 
     /// Deterministically partition a [`ParsedDiff`] into logical `CS-60` commit groups
-    /// (`build`, `ci`, `docs`, `test`, and code modules).
+    /// (`build`, `ci`, `docs`, `test`, and code modules) with subjects guaranteed to fit within
+    /// [`MAX_SUBJECT_CHARS`] (`72` chars).
     pub fn plan_from_diff(
         diff: &ParsedDiff,
         scope_hint: Option<&str>,
@@ -151,16 +152,14 @@ impl MultiCommitSplit {
             });
         }
 
+        let sanitized_hint = scope_hint.and_then(sanitize_auto_scope);
+
         let mut buckets: BTreeMap<(u8, ConventionalType, Option<String>), Vec<SafeRepoPath>> =
             BTreeMap::new();
         for file in &diff.files {
             let safe_path = SafeRepoPath::parse(&file.path)?;
             let (priority, commit_type, inferred_scope) = classify_path_for_split(&file.path);
-            let final_scope = scope_hint
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .map(ToOwned::to_owned)
-                .or(inferred_scope);
+            let final_scope = sanitized_hint.clone().or(inferred_scope);
             buckets
                 .entry((priority, commit_type, final_scope))
                 .or_default()
@@ -177,7 +176,7 @@ impl MultiCommitSplit {
                     limit: MAX_SPLIT_COMMITS,
                 });
             }
-            let summary = synthesize_split_summary(commit_type, &paths);
+            let summary = synthesize_bounded_split_summary(commit_type, scope.as_deref(), &paths);
             let selections = paths
                 .into_iter()
                 .map(|path| HunkSelection {
@@ -271,9 +270,17 @@ pub fn compute_dependency_order(commits: &[CommitPlan]) -> Result<Vec<usize>, Gi
     Ok(order)
 }
 
-fn validate_disjoint_selections(commits: &[CommitPlan]) -> Result<(), GitToolError> {
+fn validate_disjoint_selections(
+    commits: &[CommitPlan],
+    diff: Option<&ParsedDiff>,
+) -> Result<(), GitToolError> {
+    if let Some(parsed) = diff {
+        return validate_disjoint_against_diff(commits, parsed);
+    }
+
     let mut whole_file_owners: BTreeMap<&str, usize> = BTreeMap::new();
     let mut hunk_index_owners: BTreeMap<(&str, usize), usize> = BTreeMap::new();
+    let mut line_range_owners: BTreeMap<&str, Vec<(usize, usize, usize)>> = BTreeMap::new();
 
     for (commit_idx, plan) in commits.iter().enumerate() {
         for selection in &plan.selections {
@@ -290,19 +297,45 @@ fn validate_disjoint_selections(commits: &[CommitPlan]) -> Result<(), GitToolErr
             match &selection.hunks {
                 HunkSpec::All => {
                     if hunk_index_owners
-                        .keys()
-                        .any(|(owned_path, _)| *owned_path == path)
+                        .iter()
+                        .any(|((owned_path, _), &owner)| *owned_path == path && owner != commit_idx)
+                        || line_range_owners.get(path).is_some_and(|ranges| {
+                            ranges.iter().any(|&(_, _, owner)| owner != commit_idx)
+                        })
                     {
                         return Err(GitToolError::InvalidCommitPlan {
                             message: format!(
-                                "file `{path}` is claimed whole in commit {commit_idx} while another commit selects specific hunks"
+                                "file `{path}` is claimed whole in commit {commit_idx} while another commit selects specific hunks or line ranges"
                             ),
                         });
                     }
                     whole_file_owners.insert(path, commit_idx);
                 }
                 HunkSpec::Indices { indices } => {
+                    if indices.is_empty() {
+                        return Err(GitToolError::InvalidCommitPlan {
+                            message: format!(
+                                "commit {commit_idx} has an empty hunk index selection for `{path}`"
+                            ),
+                        });
+                    }
+                    if line_range_owners.get(path).is_some_and(|ranges| {
+                        ranges.iter().any(|&(_, _, owner)| owner != commit_idx)
+                    }) {
+                        return Err(GitToolError::InvalidCommitPlan {
+                            message: format!(
+                                "file `{path}` mixes hunk indices and line ranges across commits without a parsed diff to prove disjointness"
+                            ),
+                        });
+                    }
                     for &hunk_idx in indices {
+                        if hunk_idx == 0 {
+                            return Err(GitToolError::InvalidCommitPlan {
+                                message: format!(
+                                    "commit {commit_idx} references invalid 0-based hunk index for `{path}`"
+                                ),
+                            });
+                        }
                         if let Some(&prior_owner) = hunk_index_owners.get(&(path, hunk_idx)) {
                             if prior_owner != commit_idx {
                                 return Err(GitToolError::InvalidCommitPlan {
@@ -315,7 +348,94 @@ fn validate_disjoint_selections(commits: &[CommitPlan]) -> Result<(), GitToolErr
                         hunk_index_owners.insert((path, hunk_idx), commit_idx);
                     }
                 }
-                HunkSpec::LineRange { .. } => {}
+                HunkSpec::LineRange { start, end } => {
+                    if *start == 0 || *end < *start {
+                        return Err(GitToolError::InvalidCommitPlan {
+                            message: format!(
+                                "invalid line range {start}..={end} for `{path}` in commit {commit_idx}"
+                            ),
+                        });
+                    }
+                    if hunk_index_owners
+                        .iter()
+                        .any(|((owned_path, _), &owner)| *owned_path == path && owner != commit_idx)
+                    {
+                        return Err(GitToolError::InvalidCommitPlan {
+                            message: format!(
+                                "file `{path}` mixes line ranges and hunk indices across commits without a parsed diff to prove disjointness"
+                            ),
+                        });
+                    }
+                    let existing = line_range_owners.entry(path).or_default();
+                    for &(other_start, other_end, prior_owner) in existing.iter() {
+                        if prior_owner != commit_idx && *start <= other_end && other_start <= *end {
+                            return Err(GitToolError::InvalidCommitPlan {
+                                message: format!(
+                                    "line range {start}..={end} of `{path}` in commit {commit_idx} overlaps {other_start}..={other_end} in commit {prior_owner}"
+                                ),
+                            });
+                        }
+                    }
+                    existing.push((*start, *end, commit_idx));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_disjoint_against_diff(
+    commits: &[CommitPlan],
+    parsed: &ParsedDiff,
+) -> Result<(), GitToolError> {
+    let mut whole_file_owners: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut hunk_owners: BTreeMap<(&str, usize), usize> = BTreeMap::new();
+
+    for (commit_idx, plan) in commits.iter().enumerate() {
+        for selection in &plan.selections {
+            let file = parsed.file(selection.path.as_str()).ok_or_else(|| {
+                GitToolError::InvalidCommitPlan {
+                    message: format!("file `{}` has no uncommitted diff", selection.path),
+                }
+            })?;
+            let path = file.path.as_str();
+            if let Some(&prior_owner) = whole_file_owners.get(path) {
+                if prior_owner != commit_idx {
+                    return Err(GitToolError::InvalidCommitPlan {
+                        message: format!(
+                            "file `{path}` is claimed by both commit {prior_owner} and commit {commit_idx}"
+                        ),
+                    });
+                }
+            }
+
+            if matches!(selection.hunks, HunkSpec::All) || file.hunks.is_empty() {
+                if hunk_owners
+                    .iter()
+                    .any(|((owned_path, _), &owner)| *owned_path == path && owner != commit_idx)
+                {
+                    return Err(GitToolError::InvalidCommitPlan {
+                        message: format!(
+                            "file `{path}` is claimed whole in commit {commit_idx} while another commit selects specific hunks"
+                        ),
+                    });
+                }
+                whole_file_owners.insert(path, commit_idx);
+            } else {
+                let chosen = select_file_hunks(file, &selection.hunks)?;
+                for hunk in chosen {
+                    if let Some(&prior_owner) = hunk_owners.get(&(path, hunk.index)) {
+                        if prior_owner != commit_idx {
+                            return Err(GitToolError::InvalidCommitPlan {
+                                message: format!(
+                                    "hunk {} of `{path}` is claimed by both commit {prior_owner} and commit {commit_idx}",
+                                    hunk.index
+                                ),
+                            });
+                        }
+                    }
+                    hunk_owners.insert((path, hunk.index), commit_idx);
+                }
             }
         }
     }
@@ -366,10 +486,15 @@ fn infer_module_scope(path: &str) -> Option<String> {
     } else {
         first.strip_suffix(".rs").unwrap_or(first)
     };
-    let sanitized: String = candidate
+    sanitize_auto_scope(candidate)
+}
+
+fn sanitize_auto_scope(raw: &str) -> Option<String> {
+    let sanitized: String = raw
+        .trim()
         .chars()
         .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-        .take(32)
+        .take(MAX_AUTO_SPLIT_SCOPE_CHARS)
         .collect();
     if sanitized.is_empty() {
         None
@@ -378,7 +503,11 @@ fn infer_module_scope(path: &str) -> Option<String> {
     }
 }
 
-fn synthesize_split_summary(commit_type: ConventionalType, paths: &[SafeRepoPath]) -> String {
+fn synthesize_bounded_split_summary(
+    commit_type: ConventionalType,
+    scope: Option<&str>,
+    paths: &[SafeRepoPath],
+) -> String {
     let verb = match commit_type {
         ConventionalType::Feat => "add",
         ConventionalType::Fix => "fix",
@@ -391,137 +520,55 @@ fn synthesize_split_summary(commit_type: ConventionalType, paths: &[SafeRepoPath
         | ConventionalType::Build
         | ConventionalType::Chore => "update",
     };
+
+    let prefix_chars = match scope.map(str::trim).filter(|val| !val.is_empty()) {
+        Some(scope_str) => commit_type
+            .as_str()
+            .chars()
+            .count()
+            .saturating_add(scope_str.chars().count())
+            .saturating_add(4), // `(` + `)` + `: `
+        None => commit_type.as_str().chars().count().saturating_add(2), // `: `
+    };
+    let budget = MAX_SUBJECT_CHARS.saturating_sub(prefix_chars).max(1);
+
     if paths.len() == 1 {
         if let Some(single) = paths.first() {
-            return format!("{verb} {}", single.as_str());
+            let full_candidate = format!("{verb} {}", single.as_str());
+            if full_candidate.chars().count() <= budget {
+                return full_candidate;
+            }
+            let basename = single
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or(single.as_str());
+            let base_candidate = format!("{verb} {basename}");
+            if base_candidate.chars().count() <= budget {
+                return base_candidate;
+            }
+            let short_candidate = format!("{verb} 1 file");
+            if short_candidate.chars().count() <= budget {
+                return short_candidate;
+            }
+            return truncate_chars_clean(&short_candidate, budget);
         }
     }
-    format!("{verb} {} files", paths.len())
+
+    let multi_candidate = format!("{verb} {} files", paths.len());
+    if multi_candidate.chars().count() <= budget {
+        multi_candidate
+    } else {
+        truncate_chars_clean(&multi_candidate, budget)
+    }
 }
 
-/// Execute a validated [`MultiCommitSplit`] sequentially in topological dependency order.
-///
-/// Validates EVERY commit's `CS-60` message, DAG order, and hunk selections BEFORE performing
-/// any repository mutation.
-pub async fn execute_multi_commit(
-    backend: &VcsBackend,
-    split: &MultiCommitSplit,
-    policy: CommitLintPolicy,
-    author: Option<&AuthorIdentity>,
-    no_verify: bool,
-    cancel: CancelSignal,
-) -> Result<MultiCommitResult, GitToolError> {
-    if let Some(auth) = author {
-        auth.validate()?;
+fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
+    let truncated: String = text.chars().take(max_chars).collect();
+    let trimmed = truncated.trim_end_matches([' ', '.', '-', '_', '/']);
+    if trimmed.is_empty() {
+        truncated.trim().to_owned()
+    } else {
+        trimmed.to_owned()
     }
-
-    let preflight_diff = backend
-        .diff(&DiffRequest::default(), true, cancel.clone())
-        .await?;
-    let execution_order = split.validate_and_order(policy, preflight_diff.parsed.as_ref())?;
-
-    let mut created_commits = Vec::with_capacity(execution_order.len());
-    let mut updated_changelogs = Vec::new();
-
-    for &step_idx in &execution_order {
-        if cancel.is_cancelled() {
-            return Err(GitToolError::Cancelled);
-        }
-        let Some(plan) = split.commits.get(step_idx) else {
-            continue;
-        };
-
-        let mut changelog_paths_to_commit = Vec::new();
-        if let Some(changelog_plan) = &plan.changelog {
-            let target_changelog = if let Some(explicit) = &changelog_plan.path {
-                explicit.clone()
-            } else {
-                let selected_paths: Vec<SafeRepoPath> =
-                    plan.selections.iter().map(|sel| sel.path.clone()).collect();
-                let detected = detect_changelog_boundaries(backend.boundary(), &selected_paths)?;
-                if let Some(boundary_entry) = detected.first() {
-                    boundary_entry.changelog_path.clone()
-                } else {
-                    SafeRepoPath::parse(CHANGELOG_FILENAME)?
-                }
-            };
-            let contained = backend
-                .boundary()
-                .resolve(Path::new(target_changelog.as_str()))?;
-            let current_content = fs::read_to_string(&contained.absolute)
-                .map_err(|error| GitToolError::io("reading changelog", &error))?;
-            let applied = apply_changelog_update(
-                &current_content,
-                &target_changelog,
-                &changelog_plan.update,
-            )?;
-            if applied.changed {
-                fs::write(&contained.absolute, &applied.rendered)
-                    .map_err(|error| GitToolError::io("writing changelog", &error))?;
-                updated_changelogs.push(target_changelog.as_str().to_owned());
-                changelog_paths_to_commit.push(target_changelog);
-            }
-        }
-
-        let commit_res = if backend.supports(VcsFeature::HunkStaging) {
-            let _stage_res = backend
-                .stage_hunks(&plan.selections, cancel.clone())
-                .await?;
-            if !changelog_paths_to_commit.is_empty() {
-                backend
-                    .stage_paths(&changelog_paths_to_commit, cancel.clone())
-                    .await?;
-            }
-            backend
-                .commit(
-                    &CommitRequest {
-                        message: plan.message.format(),
-                        author: author.cloned(),
-                        allow_empty: false,
-                        amend: false,
-                        no_verify,
-                        paths: Vec::new(),
-                    },
-                    cancel.clone(),
-                )
-                .await?
-        } else {
-            let mut commit_paths = Vec::with_capacity(
-                plan.selections
-                    .len()
-                    .saturating_add(changelog_paths_to_commit.len()),
-            );
-            for selection in &plan.selections {
-                if !matches!(selection.hunks, HunkSpec::All) {
-                    return Err(GitToolError::UnsupportedOperation {
-                        operation: "sub_file_hunk_multi_commit",
-                        backend: backend.kind().as_str(),
-                    });
-                }
-                commit_paths.push(selection.path.clone());
-            }
-            commit_paths.extend(changelog_paths_to_commit);
-            backend
-                .commit(
-                    &CommitRequest {
-                        message: plan.message.format(),
-                        author: author.cloned(),
-                        allow_empty: false,
-                        amend: false,
-                        no_verify,
-                        paths: commit_paths,
-                    },
-                    cancel.clone(),
-                )
-                .await?
-        };
-
-        created_commits.push(commit_res);
-    }
-
-    Ok(MultiCommitResult {
-        execution_order,
-        commits: created_commits,
-        updated_changelogs,
-    })
 }

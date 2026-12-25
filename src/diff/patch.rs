@@ -15,6 +15,18 @@ pub const DEFAULT_PATCH_CONTEXT_LINES: usize = 3;
 
 const NO_EOL_SENTINEL: &str = "\0no-eol";
 
+/// Output of building a selective patch against a baseline diff while accounting for hunks
+/// already committed in earlier steps of a multi-commit sequence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SelectivePatchPlan {
+    /// Unified text patch adjusted to apply cleanly after `already_committed` hunks.
+    pub(crate) patch: String,
+    /// Whole binary file paths selected with `HunkSpec::All` (must be staged via `git add`).
+    pub(crate) binary_whole_paths: Vec<SafeRepoPath>,
+    /// Resolved 1-based hunk indices selected per canonical file path.
+    pub(crate) selected_indices_by_file: BTreeMap<String, BTreeSet<usize>>,
+}
+
 /// Build an exact unified Git patch containing ONLY the selected files and hunks.
 ///
 /// Recalculates each selected hunk's `+new_start,new_count` header based on the cumulative
@@ -24,13 +36,32 @@ pub fn build_selective_patch(
     diff: &ParsedDiff,
     selections: &[HunkSelection],
 ) -> Result<String, GitToolError> {
+    let empty_committed = BTreeMap::new();
+    let plan = build_selective_patch_with_applied(diff, selections, &empty_committed, false)?;
+    Ok(plan.patch)
+}
+
+/// Build an exact unified Git patch from `diff` for `selections`, shifting each selected hunk's
+/// `-old_start` by the cumulative delta of earlier hunks of the same file that were ALREADY
+/// committed in `already_committed`, and shifting `+new_start` by the cumulative delta of earlier
+/// hunks selected in THIS commit.
+///
+/// When `exclude_binary_stubs` is `true`, binary files selected with `HunkSpec::All` are emitted
+/// only in [`SelectivePatchPlan::binary_whole_paths`] (not as unapplicable text diff stubs in
+/// [`SelectivePatchPlan::patch`]).
+pub(crate) fn build_selective_patch_with_applied(
+    diff: &ParsedDiff,
+    selections: &[HunkSelection],
+    already_committed: &BTreeMap<String, BTreeSet<usize>>,
+    exclude_binary_stubs: bool,
+) -> Result<SelectivePatchPlan, GitToolError> {
     if selections.is_empty() {
         return Err(GitToolError::PatchError {
             message: "at least one hunk selection is required".to_owned(),
         });
     }
 
-    let mut grouped: BTreeMap<&str, (bool, BTreeSet<usize>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<&str, (SafeRepoPath, bool, BTreeSet<usize>)> = BTreeMap::new();
     for selection in selections {
         let path_str = selection.path.as_str();
         let file = diff
@@ -40,62 +71,66 @@ pub fn build_selective_patch(
             })?;
         let entry = grouped
             .entry(file.path.as_str())
-            .or_insert_with(|| (false, BTreeSet::new()));
+            .or_insert_with(|| (selection.path.clone(), false, BTreeSet::new()));
         if matches!(selection.hunks, HunkSpec::All) {
-            entry.0 = true;
+            entry.1 = true;
+            for hunk in &file.hunks {
+                entry.2.insert(hunk.index);
+            }
         } else {
             let chosen = select_file_hunks(file, &selection.hunks)?;
             for hunk in chosen {
-                entry.1.insert(hunk.index);
+                entry.2.insert(hunk.index);
             }
         }
     }
 
     let mut parts = Vec::with_capacity(grouped.len());
-    for (path_str, (select_all, chosen_indices)) in grouped {
+    let mut binary_whole_paths = Vec::new();
+    let mut selected_indices_by_file = BTreeMap::new();
+
+    for (path_str, (safe_path, select_all, chosen_indices)) in grouped {
         let file = diff
             .file(path_str)
             .ok_or_else(|| GitToolError::PatchError {
                 message: format!("missing parsed file `{path_str}`"),
             })?;
-        if select_all || (!file.hunks.is_empty() && chosen_indices.len() == file.hunks.len()) {
+        let committed_for_file = already_committed.get(path_str);
+
+        if file.is_binary {
+            if !select_all {
+                return Err(GitToolError::PatchError {
+                    message: format!("cannot partially select hunks of binary file `{path_str}`"),
+                });
+            }
+            binary_whole_paths.push(safe_path);
+            if !exclude_binary_stubs {
+                parts.push(file.raw.clone());
+            }
+            continue;
+        }
+
+        let has_prior_committed = committed_for_file.is_some_and(|set| !set.is_empty());
+        if !has_prior_committed
+            && (select_all || (!file.hunks.is_empty() && chosen_indices.len() == file.hunks.len()))
+        {
+            selected_indices_by_file.insert(file.path.clone(), chosen_indices);
             parts.push(file.raw.clone());
             continue;
         }
-        if file.is_binary {
-            return Err(GitToolError::PatchError {
-                message: format!("cannot partially select hunks of binary file `{path_str}`"),
-            });
+
+        if file.hunks.is_empty() {
+            parts.push(file.raw.clone());
+            continue;
         }
+
         let mut rendered = file.header.clone();
         if !rendered.is_empty() && !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        let mut cumulative_delta: isize = 0;
+        let mut prior_committed_delta: isize = 0;
+        let mut prior_selected_delta: isize = 0;
         for hunk in &file.hunks {
-            if !chosen_indices.contains(&hunk.index) {
-                continue;
-            }
-            let adjusted_new_start = compute_adjusted_new_start(
-                hunk.old_start,
-                hunk.old_count,
-                hunk.new_count,
-                cumulative_delta,
-            )?;
-            rendered.push_str("@@ -");
-            rendered.push_str(&format_hunk_range(hunk.old_start, hunk.old_count));
-            rendered.push_str(" +");
-            rendered.push_str(&format_hunk_range(adjusted_new_start, hunk.new_count));
-            rendered.push_str(" @@");
-            if !hunk.section_heading.is_empty() {
-                rendered.push(' ');
-                rendered.push_str(&hunk.section_heading);
-            }
-            rendered.push('\n');
-            rendered.push_str(&hunk.body);
-            if !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
             let new_count_signed =
                 isize::try_from(hunk.new_count).map_err(|_| GitToolError::ArithmeticOverflow {
                     context: "hunk new_count",
@@ -109,16 +144,78 @@ pub fn build_selective_patch(
                     context: "hunk line delta",
                 },
             )?;
-            cumulative_delta = cumulative_delta.checked_add(hunk_delta).ok_or(
+
+            if committed_for_file.is_some_and(|set| set.contains(&hunk.index)) {
+                prior_committed_delta = prior_committed_delta.checked_add(hunk_delta).ok_or(
+                    GitToolError::ArithmeticOverflow {
+                        context: "cumulative committed hunk delta",
+                    },
+                )?;
+                continue;
+            }
+            if !chosen_indices.contains(&hunk.index) {
+                continue;
+            }
+
+            let adjusted_old_start =
+                compute_adjusted_old_start(hunk.old_start, hunk.old_count, prior_committed_delta)?;
+            let adjusted_new_start = compute_adjusted_new_start(
+                adjusted_old_start,
+                hunk.old_count,
+                hunk.new_count,
+                prior_selected_delta,
+            )?;
+            rendered.push_str("@@ -");
+            rendered.push_str(&format_hunk_range(adjusted_old_start, hunk.old_count));
+            rendered.push_str(" +");
+            rendered.push_str(&format_hunk_range(adjusted_new_start, hunk.new_count));
+            rendered.push_str(" @@");
+            if !hunk.section_heading.is_empty() {
+                rendered.push(' ');
+                rendered.push_str(&hunk.section_heading);
+            }
+            rendered.push('\n');
+            rendered.push_str(&hunk.body);
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            prior_selected_delta = prior_selected_delta.checked_add(hunk_delta).ok_or(
                 GitToolError::ArithmeticOverflow {
                     context: "cumulative hunk delta",
                 },
             )?;
         }
+        selected_indices_by_file.insert(file.path.clone(), chosen_indices);
         parts.push(rendered);
     }
 
-    Ok(join_patches(&parts))
+    Ok(SelectivePatchPlan {
+        patch: join_patches(&parts),
+        binary_whole_paths,
+        selected_indices_by_file,
+    })
+}
+
+fn compute_adjusted_old_start(
+    old_start: usize,
+    old_count: usize,
+    prior_committed_delta: isize,
+) -> Result<usize, GitToolError> {
+    if old_count == 0 && old_start == 0 {
+        return Ok(0);
+    }
+    let old_start_signed =
+        isize::try_from(old_start).map_err(|_| GitToolError::ArithmeticOverflow {
+            context: "hunk old_start",
+        })?;
+    let shifted = old_start_signed.checked_add(prior_committed_delta).ok_or(
+        GitToolError::ArithmeticOverflow {
+            context: "shifted old_start",
+        },
+    )?;
+    usize::try_from(shifted.max(0)).map_err(|_| GitToolError::ArithmeticOverflow {
+        context: "non-negative old_start",
+    })
 }
 
 fn compute_adjusted_new_start(

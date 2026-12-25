@@ -1,15 +1,28 @@
-//! Hardened, bounded, non-interactive subprocess runner for Git and Jujutsu (`CS-37`, `R13`).
+//! Hardened, bounded, non-interactive subprocess runner for Git and Jujutsu (`CS-19`, `CS-37`,
+//! `CS-54`, `R13`, `R19`).
 //!
-//! - Strips ambient `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
-//!   `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_*_PATHSPECS`, and `LC_ALL`.
+//! - Spawns every subprocess via [`oms_confinement::spawn_clean_env`] (`env_clear()` + minimal
+//!   non-secret allowlist) so ambient API keys, tokens, and dangerous `GIT_*` override variables
+//!   never leak into child processes (`CS-54`, `R19`).
+//! - Resolves bare VCS executables (`git`/`jj`) strictly from safe absolute `PATH` directories
+//!   outside the untrusted workspace (`R13`).
 //! - Pins `LC_MESSAGES=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, `GIT_EDITOR=true`,
-//!   `GIT_OPTIONAL_LOCKS=0`, and `SSH_ASKPASS=false` so subprocesses never block on TTY prompts.
+//!   `GIT_OPTIONAL_LOCKS=0`, `GIT_ALLOW_PROTOCOL=none`, `GIT_NO_LAZY_FETCH=1`,
+//!   `GIT_CONFIG_NOSYSTEM=1`, and `SSH_ASKPASS=false` so subprocesses never block on TTY prompts
+//!   or initiate network access.
 //! - Caps captured stdout/stderr bytes before allocating unbounded buffers (`CS-37`).
-//! - Enforces hard timeouts, `kill_on_drop(true)`, and cooperative [`CancelSignal`] cancellation.
+//! - Enforces hard timeouts, cooperative [`CancelSignal`] cancellation, and whole process-tree
+//!   termination via [`oms_confinement::ProcessTree`] (`CS-19`).
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use oms_confinement::{CHILD_LOCALE, StdioConfig, default_search_path, spawn_clean_env};
 use oms_sdk::CancelSignal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -27,8 +40,10 @@ pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Hard maximum bytes captured per stream (`CS-37`).
 pub const HARD_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Ambient environment variables stripped from every VCS subprocess so caller environment
-/// cannot redirect repository resolution, pathspec matching, or localized messages.
+/// Dangerous ambient environment variables guaranteed never to be inherited by VCS subprocesses.
+///
+/// [`TokioCommandRunner`] clears the entire ambient environment via
+/// [`oms_confinement::spawn_clean_env`] and passes only an explicit non-secret allowlist.
 pub const STRIPPED_AMBIENT_ENV_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_COMMON_DIR",
@@ -40,18 +55,41 @@ pub const STRIPPED_AMBIENT_ENV_VARS: &[&str] = &[
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PAGER",
     "LC_ALL",
 ];
 
-/// Non-interactive environment defaults applied to every VCS subprocess.
+/// Non-interactive, no-network environment defaults applied to every VCS subprocess.
 pub const NON_INTERACTIVE_ENV_VARS: &[(&str, &str)] = &[
     ("LC_MESSAGES", "C"),
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ASKPASS", "true"),
     ("GIT_EDITOR", "true"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", "none"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
     ("SSH_ASKPASS", "false"),
     ("NO_COLOR", "1"),
+];
+
+/// Safe non-secret host environment variables forwarded for temp/user directory discovery.
+const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
 ];
 
 /// Concrete invocation specification passed to a [`CommandRunner`].
@@ -153,7 +191,8 @@ pub trait CommandRunner: Send + Sync + std::fmt::Debug {
     ) -> Result<CommandOutput, GitToolError>;
 }
 
-/// Production [`CommandRunner`] backed by [`tokio::process::Command`].
+/// Production [`CommandRunner`] backed by [`oms_confinement::spawn_clean_env`] and
+/// [`oms_confinement::ProcessTree`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TokioCommandRunner;
 
@@ -170,63 +209,53 @@ impl CommandRunner for TokioCommandRunner {
         let max_bytes = spec.max_capture_bytes.min(HARD_MAX_CAPTURE_BYTES);
         let timeout = spec.timeout.min(MAX_COMMAND_TIMEOUT);
 
-        let mut command = tokio::process::Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .stdin(if spec.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let (program_path, search_path) = resolve_clean_program(&spec.program, &spec.cwd);
+        let env_pairs = build_clean_env(&search_path, &spec.extra_env);
+        let stdio = if spec.stdin.is_some() {
+            StdioConfig::Piped
+        } else {
+            StdioConfig::NullStdinPipedOutputs
+        };
 
-        for env_name in STRIPPED_AMBIENT_ENV_VARS {
-            command.env_remove(env_name);
-        }
-        for (env_key, env_value) in NON_INTERACTIVE_ENV_VARS {
-            command.env(env_key, env_value);
-        }
-        for (env_key, env_value) in &spec.extra_env {
-            command.env(env_key, env_value);
-        }
+        let mut tree = spawn_clean_env(
+            &program_path,
+            &spec.args,
+            Some(&spec.cwd),
+            &env_pairs,
+            stdio,
+        )
+        .map_err(|error| GitToolError::io("spawning VCS subprocess", &error))?;
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| GitToolError::io("spawning VCS subprocess", &error))?;
-
-        if let Some(payload) = spec.stdin {
-            if let Some(mut stdin_pipe) = child.stdin.take() {
+        let stdin_task = spec.stdin.and_then(|payload| {
+            tree.take_stdin().map(|mut stdin_pipe| {
                 // Spawn stdin feeding so a child that emits large stdout before reading stdin
                 // cannot deadlock against bounded OS pipe buffers.
                 tokio::spawn(async move {
                     let _write_res = stdin_pipe.write_all(&payload).await;
                     let _shutdown_res = stdin_pipe.shutdown().await;
-                });
-            }
-        }
+                })
+            })
+        });
 
-        let stdout_pipe = child
-            .stdout
-            .take()
+        let stdout_pipe = tree
+            .take_stdout()
             .ok_or_else(|| GitToolError::io("capturing stdout", &"stdout pipe missing"))?;
-        let stderr_pipe = child
-            .stderr
-            .take()
+        let stderr_pipe = tree
+            .take_stderr()
             .ok_or_else(|| GitToolError::io("capturing stderr", &"stderr pipe missing"))?;
 
         let mut stdout_task = tokio::spawn(drain_bounded(stdout_pipe, max_bytes));
         let mut stderr_task = tokio::spawn(drain_bounded(stderr_pipe, max_bytes));
 
         let wait_result = tokio::select! {
-            timed = tokio::time::timeout(timeout, child.wait()) => {
+            timed = tokio::time::timeout(timeout, tree.wait()) => {
                 match timed {
                     Ok(status_res) => status_res.map_err(|error| GitToolError::io("waiting for VCS subprocess", &error))?,
                     Err(_elapsed) => {
-                        let _kill_res = child.kill().await;
-                        let _reap_res = child.wait().await;
+                        let _kill_res = tree.kill().await;
+                        if let Some(handle) = stdin_task {
+                            handle.abort();
+                        }
                         stdout_task.abort();
                         stderr_task.abort();
                         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
@@ -238,13 +267,19 @@ impl CommandRunner for TokioCommandRunner {
                 }
             }
             () = cancel.cancelled() => {
-                let _kill_res = child.kill().await;
-                let _reap_res = child.wait().await;
+                let _kill_res = tree.kill().await;
+                if let Some(handle) = stdin_task {
+                    handle.abort();
+                }
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(GitToolError::Cancelled);
             }
         };
+
+        if let Some(handle) = stdin_task {
+            handle.abort();
+        }
 
         let drain_grace = Duration::from_secs(2);
         let (stdout_bytes, stdout_truncated) =
@@ -280,6 +315,85 @@ impl CommandRunner for TokioCommandRunner {
             stderr_truncated,
         })
     }
+}
+
+/// Resolve a safe `PATH` excluding relative directories and the untrusted `cwd`, and resolve
+/// bare executable names (`"git"`, `"jj"`) against that safe `PATH`.
+fn resolve_clean_program(program: &str, excluded_cwd: &Path) -> (PathBuf, String) {
+    let canonical_excluded = std::fs::canonicalize(excluded_cwd).ok();
+    let is_outside_cwd = |candidate: &Path| {
+        let Some(ref excluded) = canonical_excluded else {
+            return !candidate.starts_with(excluded_cwd);
+        };
+        std::fs::canonicalize(candidate).map_or_else(
+            |_| !candidate.starts_with(excluded_cwd),
+            |real| !real.starts_with(excluded),
+        )
+    };
+
+    let host_path = env::var_os("PATH").unwrap_or_else(|| OsString::from(default_search_path()));
+    let safe_folders: Vec<PathBuf> = env::split_paths(&host_path)
+        .filter(|folder| folder.is_absolute() && is_outside_cwd(folder))
+        .collect();
+
+    let search_path = env::join_paths(&safe_folders)
+        .ok()
+        .and_then(|joined| joined.into_string().ok())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(default_search_path);
+
+    let program_as_path = Path::new(program);
+    if program_as_path.is_absolute() || program.contains('/') || program.contains('\\') {
+        return (program_as_path.to_path_buf(), search_path);
+    }
+
+    let binary_candidates: Vec<String> =
+        if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
+            vec![format!("{program}.exe"), program.to_owned()]
+        } else {
+            vec![program.to_owned()]
+        };
+
+    for folder in safe_folders
+        .iter()
+        .cloned()
+        .chain(env::split_paths(&default_search_path()))
+    {
+        for candidate_name in &binary_candidates {
+            let candidate = folder.join(candidate_name);
+            if candidate.is_file() && is_outside_cwd(&candidate) {
+                return (candidate, search_path);
+            }
+        }
+    }
+
+    (program_as_path.to_path_buf(), search_path)
+}
+
+/// Build an allowlist-only clean environment for VCS subprocesses (`CS-54`, `R19`).
+fn build_clean_env(search_path: &str, extra_env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env_pairs = Vec::with_capacity(
+        SAFE_PASSTHROUGH_ENV_VARS
+            .len()
+            .saturating_add(NON_INTERACTIVE_ENV_VARS.len())
+            .saturating_add(extra_env.len())
+            .saturating_add(2),
+    );
+    env_pairs.push(("PATH".to_owned(), search_path.to_owned()));
+    env_pairs.push(("LANG".to_owned(), CHILD_LOCALE.to_owned()));
+
+    for var_name in SAFE_PASSTHROUGH_ENV_VARS {
+        if let Ok(value) = env::var(var_name) {
+            env_pairs.push(((*var_name).to_owned(), value));
+        }
+    }
+    for (env_key, env_value) in NON_INTERACTIVE_ENV_VARS {
+        env_pairs.push(((*env_key).to_owned(), (*env_value).to_owned()));
+    }
+    for (env_key, env_value) in extra_env {
+        env_pairs.push((env_key.clone(), env_value.clone()));
+    }
+    env_pairs
 }
 
 /// Drain an async pipe completely while retaining at most `max_bytes` in memory (`CS-37`).

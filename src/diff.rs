@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::patch::build_selective_patch_with_applied;
 pub use self::patch::{
     DEFAULT_PATCH_CONTEXT_LINES, DiffRegion, MAX_LCS_CELL_BUDGET, build_selective_patch,
     compute_changed_regions, format_text_patch, join_patches,

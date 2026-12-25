@@ -8,15 +8,20 @@
 //! Multi-commit planning, topological dependency sorting, and execution are re-exported from
 //! this module ([`CommitPlan`], [`MultiCommitSplit`], [`execute_multi_commit`]).
 
+mod execute;
 mod planner;
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use self::planner::{
-    CommitPlan, MAX_SPLIT_COMMITS, MultiCommitResult, MultiCommitSplit, PlannedChangelogUpdate,
-    compute_dependency_order, execute_multi_commit,
+pub(crate) use self::execute::build_multi_commit_preflight_diff;
+pub use self::{
+    execute::execute_multi_commit,
+    planner::{
+        CommitPlan, MAX_SPLIT_COMMITS, MultiCommitResult, MultiCommitSplit, PlannedChangelogUpdate,
+        compute_dependency_order,
+    },
 };
 use crate::{
     error::GitToolError,

@@ -15,7 +15,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_platform_fs_safe::{EntryKind, WorkspaceBoundary};
 use serde::{Deserialize, Serialize};
 
 use self::attribution::attribute_file_records;
@@ -26,7 +26,7 @@ pub use self::attribution::{
 use crate::{
     diff::join_patches,
     error::GitToolError,
-    safety::{AgentId, SafeRepoPath},
+    safety::{AgentId, SafeRepoPath, read_confined_utf8, stat_confined_entry},
 };
 
 /// Maximum records retained in a single [`ChangeJournal`] (`CS-37`).
@@ -134,11 +134,18 @@ struct JournalState {
     records: Vec<ChangeRecord>,
 }
 
+#[derive(Debug)]
+struct JournalStorage {
+    boundary: WorkspaceBoundary,
+    relative_path: SafeRepoPath,
+    absolute_path: PathBuf,
+}
+
 /// Thread-safe, bounded, append-only per-agent change journal.
 #[derive(Debug)]
 pub struct ChangeJournal {
     state: Mutex<JournalState>,
-    storage_path: Option<PathBuf>,
+    storage: Option<JournalStorage>,
 }
 
 impl Default for ChangeJournal {
@@ -155,7 +162,7 @@ impl ChangeJournal {
                 next_id: 1,
                 records: Vec::new(),
             }),
-            storage_path: None,
+            storage: None,
         }
     }
 
@@ -168,19 +175,23 @@ impl ChangeJournal {
         let mut records = Vec::new();
         let mut next_id = 1u64;
 
-        if contained.absolute.is_file() {
-            let meta = fs::metadata(&contained.absolute)
-                .map_err(|error| GitToolError::io("stat change journal", &error))?;
-            let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            if size > MAX_JOURNAL_FILE_BYTES {
-                return Err(GitToolError::LimitExceeded {
-                    resource: "journal_file_bytes",
-                    actual: size,
-                    limit: MAX_JOURNAL_FILE_BYTES,
+        if let Some(entry) = stat_confined_entry(boundary.as_path(), relative_path)? {
+            if entry.kind == EntryKind::Symlink {
+                return Err(GitToolError::workspace_escape(
+                    "change journal path must not be a symlink",
+                ));
+            }
+            if entry.kind != EntryKind::File {
+                return Err(GitToolError::JournalError {
+                    message: "change journal path exists and is not a regular file".to_owned(),
                 });
             }
-            let raw = fs::read_to_string(&contained.absolute)
-                .map_err(|error| GitToolError::io("reading change journal", &error))?;
+            let raw = read_confined_utf8(
+                boundary.as_path(),
+                relative_path,
+                MAX_JOURNAL_FILE_BYTES,
+                "journal_file_bytes",
+            )?;
             for (line_idx, line) in raw.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -213,7 +224,11 @@ impl ChangeJournal {
 
         Ok(Self {
             state: Mutex::new(JournalState { next_id, records }),
-            storage_path: Some(contained.absolute),
+            storage: Some(JournalStorage {
+                boundary: boundary.clone(),
+                relative_path: relative_path.clone(),
+                absolute_path: contained.absolute,
+            }),
         })
     }
 
@@ -267,8 +282,20 @@ impl ChangeJournal {
             snapshot_elided,
         };
 
-        if let Some(storage_path) = &self.storage_path {
-            if let Some(parent_dir) = storage_path.parent() {
+        if let Some(storage) = &self.storage {
+            let _reverified = storage
+                .boundary
+                .resolve(Path::new(storage.relative_path.as_str()))?;
+            if let Some(existing) =
+                stat_confined_entry(storage.boundary.as_path(), &storage.relative_path)?
+            {
+                if existing.kind == EntryKind::Symlink {
+                    return Err(GitToolError::workspace_escape(
+                        "change journal path replaced with symlink",
+                    ));
+                }
+            }
+            if let Some(parent_dir) = storage.absolute_path.parent() {
                 fs::create_dir_all(parent_dir)
                     .map_err(|error| GitToolError::io("creating journal parent dir", &error))?;
             }
@@ -279,7 +306,7 @@ impl ChangeJournal {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(storage_path)
+                .open(&storage.absolute_path)
                 .map_err(|error| GitToolError::io("opening journal JSONL", &error))?;
             writeln!(file, "{encoded}")
                 .map_err(|error| GitToolError::io("appending journal JSONL", &error))?;

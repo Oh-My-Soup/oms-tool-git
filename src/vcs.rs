@@ -158,12 +158,21 @@ pub struct StatusReport {
 }
 
 /// Parameters for [`VcsBackend::status`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusRequest {
     /// Include untracked files (Git only; defaults to `true`).
     pub include_untracked: bool,
     /// Optional validated path filter.
     pub paths: Vec<SafeRepoPath>,
+}
+
+impl Default for StatusRequest {
+    fn default() -> Self {
+        Self {
+            include_untracked: true,
+            paths: Vec::new(),
+        }
+    }
 }
 
 /// Parameters for [`VcsBackend::diff`].
@@ -186,7 +195,8 @@ pub struct DiffRequest {
 /// Result of [`VcsBackend::diff`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffResult {
-    /// Raw unified diff text (secret-scrubbed).
+    /// Raw unified diff text from the VCS backend (exact for patch slicing; model-facing tool
+    /// boundaries scrub secrets and apply output caps).
     pub raw_diff: String,
     /// `true` when raw output was truncated at the capture byte cap.
     pub truncated: bool,
@@ -715,10 +725,28 @@ impl VcsBackend {
         request: &CommitRequest,
         cancel: CancelSignal,
     ) -> Result<CommitResult, GitToolError> {
+        self.commit_isolated_patch_with_paths(patch_text, &[], request, cancel)
+            .await
+    }
+
+    /// Internal variant of [`Self::commit_isolated_patch`] that also stages whole binary paths
+    /// inside the isolated temporary index (used by [`crate::execute_multi_commit`]).
+    pub(crate) async fn commit_isolated_patch_with_paths(
+        &self,
+        patch_text: &str,
+        extra_whole_paths: &[SafeRepoPath],
+        request: &CommitRequest,
+        cancel: CancelSignal,
+    ) -> Result<CommitResult, GitToolError> {
         match self {
             Self::Git(backend) => {
                 backend
-                    .commit_isolated_patch(patch_text, request, cancel)
+                    .commit_isolated_patch_with_paths(
+                        patch_text,
+                        extra_whole_paths,
+                        request,
+                        cancel,
+                    )
                     .await
             }
             Self::Jj(_) => Err(GitToolError::UnsupportedOperation {

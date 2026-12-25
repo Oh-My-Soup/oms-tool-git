@@ -114,7 +114,27 @@ pub(super) fn attribute_file_records(
     worktree_content: Option<&str>,
     scope: &BTreeSet<AgentId>,
 ) -> Result<FileAttribution, GitToolError> {
-    if file_records.iter().any(|record| record.snapshot_elided) {
+    let head_lines = split_content_lines(head_content);
+    let work_lines = split_content_lines(worktree_content);
+
+    // Short-circuit clean files immediately so stale pre-commit records or CRLF-only checkouts
+    // never produce phantom diffs or false entanglements.
+    if head_content.is_some() == worktree_content.is_some() && head_lines == work_lines {
+        return Ok(FileAttribution {
+            path: path.clone(),
+            hunks: Vec::new(),
+            own_hunk_count: 0,
+            other_hunk_count: 0,
+            entangled_hunk_count: 0,
+            selected_content: head_content.map(ToOwned::to_owned),
+            selective_patch: String::new(),
+        });
+    }
+
+    let start_idx = find_active_record_start(head_content, &head_lines, file_records);
+    let active_records = file_records.get(start_idx..).unwrap_or_default();
+
+    if active_records.iter().any(|record| record.snapshot_elided) {
         return Err(GitToolError::StagingConflict {
             message: format!(
                 "`{path}` has an elided binary/oversized journal snapshot; stage whole file explicitly"
@@ -122,9 +142,7 @@ pub(super) fn attribute_file_records(
         });
     }
 
-    let head_lines = split_content_lines(head_content);
-    let work_lines = split_content_lines(worktree_content);
-    let steps = build_history_steps(&head_lines, file_records, &work_lines);
+    let steps = build_history_steps(&head_lines, active_records, &work_lines);
     let items = replay_steps(&head_lines, &steps, &work_lines)?;
     let (hunks, selected_lines) = derive_hunks_and_select(&items, scope);
 
@@ -171,7 +189,10 @@ fn split_content_lines(text: Option<&str>) -> Vec<String> {
     if content.is_empty() {
         return Vec::new();
     }
-    let mut lines: Vec<String> = content.split('\n').map(ToOwned::to_owned).collect();
+    let mut lines: Vec<String> = content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect();
     if lines.last().is_some_and(String::is_empty) {
         let _ = lines.pop();
     }
@@ -193,13 +214,31 @@ fn join_content_lines(
         }
         return Some(String::new());
     }
-    let mut joined = lines.join("\n");
-    let wants_trailing_newline = worktree_content
+    // Match `HEAD`'s line ending convention when modifying an existing file so Windows repos
+    // with `core.autocrlf=true` (LF blobs in HEAD, CRLF in worktree) produce clean LF patches.
+    let line_ending = match head_content {
+        Some(head_text) => {
+            if head_text.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+        None => {
+            if worktree_content.is_some_and(|work_text| work_text.contains("\r\n")) {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+    };
+    let mut joined = lines.join(line_ending);
+    let wants_trailing_newline = head_content
         .map(|text| text.ends_with('\n'))
-        .or_else(|| head_content.map(|text| text.ends_with('\n')))
+        .or_else(|| worktree_content.map(|text| text.ends_with('\n')))
         .unwrap_or(true);
     if wants_trailing_newline {
-        joined.push('\n');
+        joined.push_str(line_ending);
     }
     Some(joined)
 }
@@ -241,37 +280,66 @@ struct EditStep {
     after: Vec<String>,
 }
 
-fn build_history_steps(
-    head: &[String],
+fn find_active_record_start(
+    head_content: Option<&str>,
+    head_lines: &[String],
     records: &[&ChangeRecord],
-    work: &[String],
-) -> Vec<EditStep> {
-    let mut start_idx = 0usize;
+) -> usize {
     for (idx, record) in records.iter().enumerate().rev() {
+        if record.snapshot_elided {
+            continue;
+        }
         let after_lines = split_content_lines(record.after.as_deref());
-        if after_lines == head {
-            start_idx = idx.saturating_add(1);
-            break;
+        if record.after.is_some() == head_content.is_some() && after_lines == head_lines {
+            return idx.saturating_add(1);
         }
         let before_lines = split_content_lines(record.before.as_deref());
-        if before_lines == head {
-            start_idx = idx;
-            break;
+        if record.before.is_some() == head_content.is_some() && before_lines == head_lines {
+            return idx;
+        }
+        if record_already_in_head(&before_lines, &after_lines, head_lines) {
+            return idx.saturating_add(1);
         }
     }
+    0
+}
 
+/// Returns `true` when 100% of a record's edit (`rec_before -> rec_after`) is already contained
+/// in `head` (i.e. lies strictly on a shortest edit path from `rec_before` to `head`), which
+/// identifies stale pre-commit records after an external commit moved `HEAD` forward.
+fn record_already_in_head(rec_before: &[String], rec_after: &[String], head: &[String]) -> bool {
+    let edit_cost = region_edit_cost(&compute_changed_regions(rec_before, rec_after));
+    if edit_cost == 0 {
+        return true;
+    }
+    let before_to_head = region_edit_cost(&compute_changed_regions(rec_before, head));
+    let after_to_head = region_edit_cost(&compute_changed_regions(rec_after, head));
+    before_to_head
+        .checked_sub(after_to_head)
+        .is_some_and(|delta| delta == edit_cost)
+}
+
+fn region_edit_cost(regions: &[crate::diff::DiffRegion]) -> usize {
+    regions.iter().fold(0usize, |acc, region| {
+        let removed = region.old_end.saturating_sub(region.old_start);
+        let added = region.new_end.saturating_sub(region.new_start);
+        acc.saturating_add(removed).saturating_add(added)
+    })
+}
+
+fn build_history_steps(
+    head: &[String],
+    active_records: &[&ChangeRecord],
+    work: &[String],
+) -> Vec<EditStep> {
     let mut steps = Vec::new();
     let mut current = head.to_vec();
-    for (offset, record) in records.iter().enumerate().skip(start_idx) {
+    for (offset, record) in active_records.iter().enumerate() {
         let rec_before = split_content_lines(record.before.as_deref());
         let rec_after = split_content_lines(record.after.as_deref());
         if current != rec_before {
             steps.push(EditStep {
-                actor: if offset == start_idx {
-                    Actor::Pre
-                } else {
-                    Actor::Gap
-                },
+                actor: if offset == 0 { Actor::Pre } else { Actor::Gap },
                 before: current,
                 after: rec_before.clone(),
             });
@@ -288,7 +356,7 @@ fn build_history_steps(
 
     if current != work {
         steps.push(EditStep {
-            actor: if records.is_empty() {
+            actor: if active_records.is_empty() {
                 Actor::Unrecorded
             } else {
                 Actor::Tail
@@ -429,6 +497,40 @@ fn replay_steps(
     Ok(items)
 }
 
+fn dead_non_head_crosses_scope(item: &LineItem, scope: &BTreeSet<AgentId>) -> bool {
+    let ins_in_scope = item.inserted_by.is_in_scope(scope);
+    let del_in_scope = item
+        .deleted_by
+        .as_ref()
+        .is_some_and(|actor| actor.is_in_scope(scope));
+    if ins_in_scope != del_in_scope {
+        return true;
+    }
+    if ins_in_scope {
+        item.replaced_actors
+            .iter()
+            .any(|replaced| !matches!(replaced, Actor::Head) && !replaced.is_in_scope(scope))
+    } else {
+        item.replaced_actors
+            .iter()
+            .any(|replaced| replaced.is_in_scope(scope))
+    }
+}
+
+fn is_noop_roundtrip_hunk(ops: &[AttributedOp]) -> bool {
+    let removed: Vec<&str> = ops
+        .iter()
+        .filter(|op| op.kind == ChangeOpKind::Removed)
+        .map(|op| op.text.as_str())
+        .collect();
+    let added: Vec<&str> = ops
+        .iter()
+        .filter(|op| op.kind == ChangeOpKind::Added)
+        .map(|op| op.text.as_str())
+        .collect();
+    !removed.is_empty() && removed == added
+}
+
 fn derive_hunks_and_select(
     items: &[LineItem],
     scope: &BTreeSet<AgentId>,
@@ -440,6 +542,7 @@ fn derive_hunks_and_select(
         work_count: usize,
         item_indices: Vec<usize>,
         ops: Vec<AttributedOp>,
+        has_cross_scope_dead_item: bool,
     }
 
     let mut pending_hunks: Vec<PendingHunk> = Vec::new();
@@ -452,7 +555,9 @@ fn derive_hunks_and_select(
         let is_anchor = item.alive && item.head_index.is_some();
         if is_anchor {
             if let Some(finished) = current.take() {
-                pending_hunks.push(finished);
+                if !finished.ops.is_empty() && !is_noop_roundtrip_hunk(&finished.ops) {
+                    pending_hunks.push(finished);
+                }
             }
             head_line = head_line.saturating_add(1);
             work_line = work_line.saturating_add(1);
@@ -461,6 +566,20 @@ fn derive_hunks_and_select(
         let is_deleted_head = !item.alive && item.head_index.is_some();
         let is_added_line = item.alive && item.head_index.is_none();
         if !is_deleted_head && !is_added_line {
+            // Dead non-HEAD intermediate line: preserve cross-scope entanglement signal
+            // (e.g. agent modified a HEAD line and developer later deleted the agent's line).
+            if dead_non_head_crosses_scope(item, scope) {
+                let hunk = current.get_or_insert_with(|| PendingHunk {
+                    head_start: head_line,
+                    head_count: 0,
+                    work_start: work_line,
+                    work_count: 0,
+                    item_indices: Vec::new(),
+                    ops: Vec::new(),
+                    has_cross_scope_dead_item: false,
+                });
+                hunk.has_cross_scope_dead_item = true;
+            }
             continue;
         }
 
@@ -471,6 +590,7 @@ fn derive_hunks_and_select(
             work_count: 0,
             item_indices: Vec::new(),
             ops: Vec::new(),
+            has_cross_scope_dead_item: false,
         });
 
         let (kind, actor, ownership) = if is_deleted_head {
@@ -519,7 +639,9 @@ fn derive_hunks_and_select(
         next_op_id = next_op_id.saturating_add(1);
     }
     if let Some(finished) = current {
-        pending_hunks.push(finished);
+        if !finished.ops.is_empty() && !is_noop_roundtrip_hunk(&finished.ops) {
+            pending_hunks.push(finished);
+        }
     }
 
     let mut selected_item_indices = BTreeSet::new();
@@ -534,17 +656,22 @@ fn derive_hunks_and_select(
             .ops
             .iter()
             .any(|op| op.ownership == OwnershipStatus::Own);
+        let has_other = pending
+            .ops
+            .iter()
+            .any(|op| op.ownership == OwnershipStatus::Other);
 
-        let hunk_ownership = if has_entangled {
-            for op in &mut pending.ops {
-                op.ownership = OwnershipStatus::Entangled;
-            }
-            OwnershipStatus::Entangled
-        } else if has_own {
-            OwnershipStatus::Own
-        } else {
-            OwnershipStatus::Other
-        };
+        let hunk_ownership =
+            if has_entangled || pending.has_cross_scope_dead_item || (has_own && has_other) {
+                for op in &mut pending.ops {
+                    op.ownership = OwnershipStatus::Entangled;
+                }
+                OwnershipStatus::Entangled
+            } else if has_own {
+                OwnershipStatus::Own
+            } else {
+                OwnershipStatus::Other
+            };
 
         for (op_idx, op) in pending.ops.iter().enumerate() {
             if op.ownership == OwnershipStatus::Own {

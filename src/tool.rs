@@ -1,0 +1,748 @@
+//! [`GitTool`] implementing [`oms_sdk::Tool`] for workspace-confined Git and Jujutsu operations.
+//!
+//! Exposes 8 structured operations: `status`, `diff`, `log`, `stage_hunks`, `commit`,
+//! `multi_commit`, `changelog`, and `branch`.
+
+mod schema;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, SchedulingClass,
+    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+};
+use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use self::schema::{
+    BranchOpKind, GitToolInput, build_capabilities, build_footprint, git_tool_input_schema,
+    parse_safe_paths, resolve_commit_message,
+};
+use crate::{
+    changelog::{
+        CHANGELOG_FILENAME, ChangelogUpdate, apply_changelog_update, detect_changelog_boundaries,
+    },
+    conventional::{
+        CommitLintPolicy, MultiCommitSplit, execute_multi_commit, lint_commit_message_with_policy,
+    },
+    error::{GitToolError, scrub_secrets, truncate_utf8_bytes},
+    journal::{AgentSelectivePlan, ChangeJournal},
+    process::{
+        CommandRunner, DEFAULT_COMMAND_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES, TokioCommandRunner,
+    },
+    safety::{AgentId, BranchName, RevisionSpec, SafeRepoPath, resolve_workspace_subdir},
+    vcs::{
+        BranchAction, CommitRequest, DEFAULT_LOG_LIMIT, DiffRequest, LogRequest, StatusRequest,
+        VcsBackend, VcsExecutionConfig, VcsPreference,
+    },
+};
+
+/// Canonical OMS tool identifier advertised by [`GitTool`].
+pub const GIT_TOOL_ID: &str = "git";
+
+/// Workspace root resource handle referenced in descriptors and conflict footprints.
+pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
+
+/// Program handle for Git subprocess capability declarations.
+pub const GIT_PROGRAM_HANDLE: &str = "git";
+
+/// Program handle for Jujutsu subprocess capability declarations.
+pub const JJ_PROGRAM_HANDLE: &str = "jj";
+
+/// Default maximum formatted text output bytes returned to the model (`CS-37`).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Hard maximum formatted text output bytes returned to the model (`CS-37`).
+pub const HARD_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Exclusive lock key acquired on mutating VCS operations to serialize index/HEAD mutations.
+pub const VCS_INDEX_LOCK_KEY: &str = "vcs-index";
+
+/// Configuration for [`GitTool`].
+#[derive(Debug, Clone)]
+pub struct GitToolConfig {
+    /// Absolute workspace root directory confining every VCS operation (`R13`).
+    pub workspace_dir: PathBuf,
+    /// Backend preference when `.jj` and `.git` are colocated at the same root.
+    pub backend_preference: VcsPreference,
+    /// Maximum text bytes returned in `ToolOutput` content blocks (`CS-37`).
+    pub max_output_bytes: usize,
+    /// Per-command execution deadline (`CS-37`).
+    pub command_timeout: Duration,
+    /// Maximum bytes captured from subprocess stdout/stderr (`CS-37`).
+    pub max_capture_bytes: usize,
+    /// Enforce RFC-0002 `CS-60` Conventional Commit linting on `commit` and `multi_commit`.
+    pub strict_cs60: bool,
+    /// Permit destructive force branch deletion (`git branch -D`). Defaults to `false`.
+    pub allow_force_branch_delete: bool,
+    /// Optional shared [`ChangeJournal`] enabling per-agent selective staging and commits.
+    pub journal: Option<Arc<ChangeJournal>>,
+}
+
+impl GitToolConfig {
+    /// Create a [`GitToolConfig`] scoped to `workspace_dir` with secure RFC-0001/RFC-0002 defaults.
+    pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_dir: workspace_dir.into(),
+            backend_preference: VcsPreference::Auto,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+            strict_cs60: true,
+            allow_force_branch_delete: false,
+            journal: None,
+        }
+    }
+
+    /// Attach a shared [`ChangeJournal`] for per-agent attribution and selective commits.
+    pub fn with_journal(mut self, journal: Arc<ChangeJournal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Configure backend preference for colocated `.jj` + `.git` repositories.
+    pub const fn with_backend_preference(mut self, preference: VcsPreference) -> Self {
+        self.backend_preference = preference;
+        self
+    }
+
+    /// Enable or disable strict `CS-60` commit message validation.
+    pub const fn with_strict_cs60(mut self, enabled: bool) -> Self {
+        self.strict_cs60 = enabled;
+        self
+    }
+
+    /// Enable or disable destructive force branch deletion (`-D`).
+    pub const fn with_allow_force_branch_delete(mut self, enabled: bool) -> Self {
+        self.allow_force_branch_delete = enabled;
+        self
+    }
+}
+
+/// Slot 3 native Git + Jujutsu VCS tool (`oms_sdk::Tool`).
+#[derive(Debug, Clone)]
+pub struct GitTool {
+    config: GitToolConfig,
+    boundary: WorkspaceBoundary,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl GitTool {
+    /// Construct a [`GitTool`] using the production [`TokioCommandRunner`].
+    pub fn new(config: GitToolConfig) -> Result<Self, GitToolError> {
+        Self::with_runner(config, Arc::new(TokioCommandRunner))
+    }
+
+    /// Construct a [`GitTool`] with a custom [`CommandRunner`] (for deterministic offline tests).
+    pub fn with_runner(
+        config: GitToolConfig,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Result<Self, GitToolError> {
+        let boundary = WorkspaceBoundary::new(&config.workspace_dir)?;
+        Ok(Self {
+            config,
+            boundary,
+            runner,
+        })
+    }
+
+    /// Borrow the configured [`WorkspaceBoundary`].
+    pub fn boundary(&self) -> &WorkspaceBoundary {
+        &self.boundary
+    }
+
+    /// Borrow the tool's [`GitToolConfig`].
+    pub fn config(&self) -> &GitToolConfig {
+        &self.config
+    }
+
+    fn open_backend(&self, working_subdir: Option<&str>) -> Result<VcsBackend, GitToolError> {
+        let start_dir = resolve_workspace_subdir(&self.boundary, working_subdir)?;
+        VcsBackend::detect_with_runner(
+            self.boundary.as_path(),
+            &start_dir,
+            self.config.backend_preference,
+            Arc::clone(&self.runner),
+            VcsExecutionConfig {
+                timeout: self.config.command_timeout,
+                max_capture_bytes: self.config.max_capture_bytes,
+                allow_force_branch_delete: self.config.allow_force_branch_delete,
+            },
+        )
+    }
+
+    fn lint_policy(&self) -> CommitLintPolicy {
+        CommitLintPolicy {
+            strict_cs60_header: self.config.strict_cs60,
+            ..CommitLintPolicy::default()
+        }
+    }
+
+    fn capped_text(&self, text: &str) -> String {
+        let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+        let scrubbed = scrub_secrets(text);
+        if scrubbed.len() <= cap {
+            return scrubbed;
+        }
+        let truncated = truncate_utf8_bytes(&scrubbed, cap);
+        format!("{truncated}\n[output truncated at {cap} bytes]")
+    }
+
+    async fn execute_inner(
+        &self,
+        input: GitToolInput,
+        ctx: &ToolExecutionContext,
+    ) -> Result<ToolOutput, GitToolError> {
+        let cancel = ctx.cancel.clone();
+        match input {
+            GitToolInput::Status {
+                working_subdir,
+                include_untracked,
+                paths,
+            } => {
+                let _emit = ctx.progress.emit("inspecting VCS status", None, None).await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let report = backend
+                    .status(
+                        &StatusRequest {
+                            include_untracked: include_untracked.unwrap_or(true),
+                            paths: parse_safe_paths(paths)?,
+                        },
+                        cancel,
+                    )
+                    .await?;
+                let text = format!(
+                    "backend: {} | branch: {} | staged: {} unstaged: {} untracked: {} conflicted: {}",
+                    report.backend.as_str(),
+                    report.branch.as_deref().unwrap_or("(detached)"),
+                    report.summary.staged,
+                    report.summary.unstaged,
+                    report.summary.untracked,
+                    report.summary.conflicted
+                );
+                structured_output(self.capped_text(&text), &report)
+            }
+
+            GitToolInput::Diff {
+                working_subdir,
+                staged,
+                base,
+                head,
+                paths,
+                context_lines,
+                parse_hunks,
+                max_bytes,
+            } => {
+                let _emit = ctx.progress.emit("computing VCS diff", None, None).await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let request = DiffRequest {
+                    staged: staged.unwrap_or(false),
+                    base: base.as_deref().map(RevisionSpec::parse).transpose()?,
+                    head: head.as_deref().map(RevisionSpec::parse).transpose()?,
+                    paths: parse_safe_paths(paths)?,
+                    context_lines,
+                    max_bytes,
+                };
+                let diff = backend
+                    .diff(&request, parse_hunks.unwrap_or(true), cancel)
+                    .await?;
+                let text = if diff.raw_diff.is_empty() {
+                    "(no diff)".to_owned()
+                } else {
+                    self.capped_text(&diff.raw_diff)
+                };
+                structured_output(text, &diff)
+            }
+
+            GitToolInput::Log {
+                working_subdir,
+                limit,
+                rev,
+                base,
+                path,
+            } => {
+                let _emit = ctx.progress.emit("reading VCS log", None, None).await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let entries = backend
+                    .log(
+                        &LogRequest {
+                            limit: limit.unwrap_or(DEFAULT_LOG_LIMIT),
+                            rev: rev.as_deref().map(RevisionSpec::parse).transpose()?,
+                            base: base.as_deref().map(RevisionSpec::parse).transpose()?,
+                            path: path.as_deref().map(SafeRepoPath::parse).transpose()?,
+                        },
+                        cancel,
+                    )
+                    .await?;
+                let text = if entries.is_empty() {
+                    "(no commits)".to_owned()
+                } else {
+                    entries
+                        .iter()
+                        .map(|entry| format!("{} {}", entry.short_oid, entry.subject))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                structured_output(self.capped_text(&text), &entries)
+            }
+
+            GitToolInput::StageHunks {
+                working_subdir,
+                selections,
+                agent_id,
+                include_subagents,
+                fail_on_entangled,
+            } => {
+                let _emit = ctx
+                    .progress
+                    .emit("staging selected hunks", None, None)
+                    .await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                if let Some(raw_agent) = agent_id {
+                    let agent = AgentId::new(raw_agent)?;
+                    let plan = self
+                        .build_agent_plan(
+                            &backend,
+                            &agent,
+                            include_subagents.unwrap_or(true),
+                            fail_on_entangled.unwrap_or(true),
+                            cancel.clone(),
+                        )
+                        .await?;
+                    if !plan.combined_patch.is_empty() {
+                        backend.stage_patch(&plan.combined_patch, cancel).await?;
+                    }
+                    let text = format!(
+                        "staged {} file(s) for agent `{}` (skipped {} unrelated file(s), {} entangled)",
+                        plan.staged_paths.len(),
+                        agent,
+                        plan.untouched_other_paths.len(),
+                        plan.entangled_paths.len()
+                    );
+                    return structured_output(self.capped_text(&text), &plan);
+                }
+                let staged = backend.stage_hunks(&selections, cancel).await?;
+                let text = format!(
+                    "staged {} hunk(s) across {} file(s)",
+                    staged.staged_hunk_count,
+                    staged.staged_files.len()
+                );
+                structured_output(self.capped_text(&text), &staged)
+            }
+
+            GitToolInput::Commit {
+                working_subdir,
+                message,
+                commit_type,
+                scope,
+                summary,
+                body,
+                footers,
+                selections,
+                agent_id,
+                include_subagents,
+                fail_on_entangled,
+                allow_empty,
+                amend,
+                no_verify,
+                author,
+            } => {
+                let _emit = ctx.progress.emit("creating VCS commit", None, None).await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let rendered_message =
+                    resolve_commit_message(message, commit_type, scope, summary, body, footers)?;
+                let lint_report =
+                    lint_commit_message_with_policy(&rendered_message, self.lint_policy(), &[]);
+                if self.config.strict_cs60 {
+                    let _checked = lint_report.clone().into_result()?;
+                }
+                if let Some(auth) = &author {
+                    auth.validate()?;
+                }
+
+                let commit_result = if let Some(raw_agent) = agent_id {
+                    let agent = AgentId::new(raw_agent)?;
+                    let plan = self
+                        .build_agent_plan(
+                            &backend,
+                            &agent,
+                            include_subagents.unwrap_or(true),
+                            fail_on_entangled.unwrap_or(true),
+                            cancel.clone(),
+                        )
+                        .await?;
+                    backend
+                        .commit_isolated_patch(
+                            &plan.combined_patch,
+                            &CommitRequest {
+                                message: rendered_message,
+                                author,
+                                allow_empty: allow_empty.unwrap_or(false),
+                                amend: amend.unwrap_or(false),
+                                no_verify: no_verify.unwrap_or(false),
+                                paths: Vec::new(),
+                            },
+                            cancel,
+                        )
+                        .await?
+                } else {
+                    if !selections.is_empty() {
+                        let _staged = backend.stage_hunks(&selections, cancel.clone()).await?;
+                    }
+                    backend
+                        .commit(
+                            &CommitRequest {
+                                message: rendered_message,
+                                author,
+                                allow_empty: allow_empty.unwrap_or(false),
+                                amend: amend.unwrap_or(false),
+                                no_verify: no_verify.unwrap_or(false),
+                                paths: Vec::new(),
+                            },
+                            cancel,
+                        )
+                        .await?
+                };
+
+                let details = json!({
+                    "commit": commit_result,
+                    "lint": lint_report,
+                });
+                let oid_str = commit_result
+                    .oid
+                    .as_ref()
+                    .map_or("(unknown)", |oid| oid.short());
+                let text = format!("committed {oid_str}: {}", commit_result.subject);
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text {
+                        text: self.capped_text(&text),
+                    }],
+                    details_json: details,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            GitToolInput::MultiCommit {
+                working_subdir,
+                plan,
+                auto_plan,
+                scope_hint,
+                dry_run,
+                author,
+                no_verify,
+            } => {
+                let _emit = ctx
+                    .progress
+                    .emit("planning/executing multi-commit split", None, None)
+                    .await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let split = if let Some(explicit_plan) = plan {
+                    explicit_plan
+                } else if auto_plan.unwrap_or(false) {
+                    let diff = backend
+                        .diff(&DiffRequest::default(), true, cancel.clone())
+                        .await?;
+                    let parsed = diff.parsed.ok_or_else(|| GitToolError::InvalidCommitPlan {
+                        message: "diff could not be parsed for auto multi-commit planning"
+                            .to_owned(),
+                    })?;
+                    MultiCommitSplit::plan_from_diff(&parsed, scope_hint.as_deref())?
+                } else {
+                    return Err(GitToolError::InvalidCommitPlan {
+                        message: "either `plan` or `auto_plan: true` must be provided".to_owned(),
+                    });
+                };
+
+                if dry_run.unwrap_or(false) {
+                    let diff = backend.diff(&DiffRequest::default(), true, cancel).await?;
+                    let order =
+                        split.validate_and_order(self.lint_policy(), diff.parsed.as_ref())?;
+                    let text = format!(
+                        "validated multi-commit plan ({} commits, dry_run=true)",
+                        order.len()
+                    );
+                    let details = json!({
+                        "dry_run": true,
+                        "execution_order": order,
+                        "plan": split,
+                    });
+                    return Ok(ToolOutput {
+                        content_blocks: vec![ContentBlock::Text {
+                            text: self.capped_text(&text),
+                        }],
+                        details_json: details,
+                        is_error: false,
+                        artifacts: Vec::new(),
+                    });
+                }
+
+                let result = execute_multi_commit(
+                    &backend,
+                    &split,
+                    self.lint_policy(),
+                    author.as_ref(),
+                    no_verify.unwrap_or(false),
+                    cancel,
+                )
+                .await?;
+                let text = format!("created {} split commit(s)", result.commits.len());
+                structured_output(self.capped_text(&text), &result)
+            }
+
+            GitToolInput::Changelog {
+                working_subdir,
+                path,
+                entries,
+                deletions,
+                dry_run,
+                stage,
+            } => {
+                let _emit = ctx.progress.emit("updating CHANGELOG.md", None, None).await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let target_path = if let Some(raw_path) = path {
+                    SafeRepoPath::parse(raw_path)?
+                } else {
+                    let status = backend
+                        .status(&StatusRequest::default(), cancel.clone())
+                        .await?;
+                    let changed_paths: Vec<SafeRepoPath> = status
+                        .entries
+                        .iter()
+                        .filter_map(|entry| SafeRepoPath::parse(&entry.path).ok())
+                        .collect();
+                    let boundaries =
+                        detect_changelog_boundaries(backend.boundary(), &changed_paths)?;
+                    if let Some(item) = boundaries.first() {
+                        item.changelog_path.clone()
+                    } else {
+                        SafeRepoPath::parse(CHANGELOG_FILENAME)?
+                    }
+                };
+                let contained = backend
+                    .boundary()
+                    .resolve(Path::new(target_path.as_str()))?;
+                let current_content = fs::read_to_string(&contained.absolute)
+                    .map_err(|error| GitToolError::io("reading CHANGELOG.md", &error))?;
+                let update = ChangelogUpdate {
+                    additions: entries,
+                    deletions,
+                };
+                let report = apply_changelog_update(&current_content, &target_path, &update)?;
+                if !dry_run.unwrap_or(false) && report.changed {
+                    fs::write(&contained.absolute, &report.rendered)
+                        .map_err(|error| GitToolError::io("writing CHANGELOG.md", &error))?;
+                    if stage.unwrap_or(false) {
+                        backend
+                            .stage_paths(std::slice::from_ref(&target_path), cancel)
+                            .await?;
+                    }
+                }
+                let text = format!(
+                    "{}: +{} -{} entry change(s) (changed={}, dry_run={})",
+                    report.path,
+                    report.added_count,
+                    report.removed_count,
+                    report.changed,
+                    dry_run.unwrap_or(false)
+                );
+                structured_output(self.capped_text(&text), &report)
+            }
+
+            GitToolInput::Branch {
+                working_subdir,
+                action,
+                name,
+                start_point,
+                force,
+            } => {
+                let _emit = ctx
+                    .progress
+                    .emit("executing VCS branch op", None, None)
+                    .await;
+                let backend = self.open_backend(working_subdir.as_deref())?;
+                let branch_action = match action {
+                    BranchOpKind::List => BranchAction::List,
+                    BranchOpKind::Create => {
+                        let raw_name = name.ok_or_else(|| {
+                            GitToolError::unsafe_input("name", "branch `create` requires `name`")
+                        })?;
+                        BranchAction::Create {
+                            name: BranchName::parse(raw_name)?,
+                            start_point: start_point
+                                .as_deref()
+                                .map(RevisionSpec::parse)
+                                .transpose()?,
+                        }
+                    }
+                    BranchOpKind::Switch => {
+                        let raw_name = name.ok_or_else(|| {
+                            GitToolError::unsafe_input("name", "branch `switch` requires `name`")
+                        })?;
+                        BranchAction::Switch {
+                            name: BranchName::parse(raw_name)?,
+                        }
+                    }
+                    BranchOpKind::Delete => {
+                        let raw_name = name.ok_or_else(|| {
+                            GitToolError::unsafe_input("name", "branch `delete` requires `name`")
+                        })?;
+                        BranchAction::Delete {
+                            name: BranchName::parse(raw_name)?,
+                            force: force.unwrap_or(false),
+                        }
+                    }
+                };
+                let result = backend.branch(&branch_action, cancel).await?;
+                let text = if result.action == "list" {
+                    result
+                        .branches
+                        .iter()
+                        .map(|branch| {
+                            let prefix = if branch.current { "* " } else { "  " };
+                            format!("{prefix}{}", branch.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    format!(
+                        "branch {}: {}",
+                        result.action,
+                        result.branch.as_deref().unwrap_or_default()
+                    )
+                };
+                structured_output(self.capped_text(&text), &result)
+            }
+        }
+    }
+
+    async fn build_agent_plan(
+        &self,
+        backend: &VcsBackend,
+        agent: &AgentId,
+        include_subagents: bool,
+        fail_on_entangled: bool,
+        cancel: CancelSignal,
+    ) -> Result<AgentSelectivePlan, GitToolError> {
+        let journal = self
+            .config
+            .journal
+            .as_ref()
+            .ok_or_else(|| GitToolError::JournalError {
+                message:
+                    "no ChangeJournal configured on GitTool for agent-scoped selective staging"
+                        .to_owned(),
+            })?;
+        let scope = journal.resolve_agent_scope(agent, include_subagents)?;
+        let status = backend
+            .status(
+                &StatusRequest {
+                    include_untracked: true,
+                    paths: Vec::new(),
+                },
+                cancel.clone(),
+            )
+            .await?;
+
+        let mut candidate_paths = BTreeSet::new();
+        for touched in journal.touched_paths_for_scope(&scope)? {
+            candidate_paths.insert(touched);
+        }
+        for entry in &status.entries {
+            if let Ok(safe) = SafeRepoPath::parse(&entry.path) {
+                candidate_paths.insert(safe);
+            }
+        }
+
+        let mut file_states = BTreeMap::new();
+        for path in candidate_paths {
+            let head_content = backend.read_head_file(&path, cancel.clone()).await?;
+            let contained = backend.boundary().resolve(Path::new(path.as_str()))?;
+            let work_content = if contained.absolute.is_file() {
+                Some(
+                    fs::read_to_string(&contained.absolute)
+                        .map_err(|error| GitToolError::io("reading worktree file", &error))?,
+                )
+            } else {
+                None
+            };
+            if head_content != work_content {
+                file_states.insert(path, (head_content, work_content));
+            }
+        }
+
+        journal.build_selective_plan(&scope, &file_states, fail_on_entangled)
+    }
+}
+
+#[async_trait]
+impl Tool for GitTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: GIT_TOOL_ID.to_owned(),
+            description: "Workspace-confined Git and Jujutsu (jj) VCS tool supporting status, diff, log, selective hunk staging, per-agent ChangeJournal commits, CS-60 Conventional Commit multi-commit splitting, Keep-a-Changelog updates, and branch operations.".to_owned(),
+            input_schema_json: git_tool_input_schema(),
+            scheduling_class: SchedulingClass::Write,
+            conflict_footprint: Some(build_footprint(true)),
+            approval_severity: ApprovalSeverity::Medium,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: build_capabilities(true),
+        }
+    }
+
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let parsed: GitToolInput = serde_json::from_value(arguments.clone()).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid `git` tool arguments: {error}"))
+        })?;
+        Ok(build_capabilities(parsed.is_mutating()))
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        let parsed: GitToolInput = serde_json::from_value(arguments.clone()).ok()?;
+        Some(build_footprint(parsed.is_mutating()))
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "git tool invocation cancelled before execution".to_owned(),
+            ));
+        }
+        let parsed: GitToolInput =
+            serde_json::from_value(invocation.arguments_json).map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid `git` tool arguments: {error}"))
+            })?;
+        self.execute_inner(parsed, &ctx)
+            .await
+            .map_err(GitToolError::into_sdk_error)
+    }
+}
+
+fn structured_output<Payload: Serialize>(
+    text: String,
+    payload: &Payload,
+) -> Result<ToolOutput, GitToolError> {
+    let details_json = serde_json::to_value(payload).map_err(|error| GitToolError::PatchError {
+        message: format!("failed serializing tool details: {error}"),
+    })?;
+    Ok(ToolOutput {
+        content_blocks: vec![ContentBlock::Text { text }],
+        details_json,
+        is_error: false,
+        artifacts: Vec::new(),
+    })
+}

@@ -1,0 +1,34 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-git"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-git"
+description = "Opt-in workspace-confined Git and Jujutsu (jj) VCS tool with per-agent selective hunk staging and CS-60 Conventional Commit planning"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "process_spawn"
+allowed_program_handles = ["git", "jj"]
+allow_network = false
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace-root"
+
+[interfaces.capabilities.constraints]
+allow_list_dir = true
+allow_subdirectories = true
+
+[[interfaces.capabilities]]
+cap = "fs_write"
+root_handle = "workspace-root"
+max_write_bytes = 16777216

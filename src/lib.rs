@@ -62,7 +62,7 @@ use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use process::{
     CommandOutput, CommandRunner, CommandSpec, DEFAULT_COMMAND_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
-    HARD_MAX_CAPTURE_BYTES, MAX_COMMAND_TIMEOUT, NON_INTERACTIVE_ENV_VARS,
+    HARD_MAX_CAPTURE_BYTES, MAX_COMMAND_TIMEOUT, NON_INTERACTIVE_ENV_VARS, RawCommandOutput,
     STRIPPED_AMBIENT_ENV_VARS, TokioCommandRunner,
 };
 pub use safety::{

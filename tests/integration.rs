@@ -405,7 +405,7 @@ async fn change_journal_commits_only_target_agent_hunks_without_sweeping_develop
 
     // 2. Agent `worker-alpha` edits lines 26-28 of src/lib.rs and records the edit in ChangeJournal.
     let boundary = WorkspaceBoundary::new(dir.path()).unwrap();
-    let journal_rel = SafeRepoPath::parse(".oms-journal/changes.jsonl").unwrap();
+    let journal_rel = SafeRepoPath::parse(".change-journal/changes.jsonl").unwrap();
     let journal = ChangeJournal::open_jsonl(&boundary, &journal_rel).unwrap();
 
     let mut after_agent = after_dev.clone();

@@ -503,41 +503,41 @@ fn parse_range_pair(range: &str, header: &str) -> Result<(usize, usize), GitTool
 }
 
 fn split_git_diff_header_paths(rest: &str) -> Result<(String, String), GitToolError> {
-    let (first_token, remainder) = take_diff_path_token(rest)?;
+    // Fast exact match for unquoted identical old/new paths (`a/<path> b/<path>`), including
+    // paths containing spaces or even `" b/"`.
+    if !rest.starts_with('"') && rest.len() >= 5 && rest.len().saturating_sub(1).is_multiple_of(2) {
+        let mid = rest.len().saturating_sub(1) / 2;
+        if rest.as_bytes().get(mid) == Some(&b' ') {
+            if let (Some(left), Some(right)) = (rest.get(..mid), rest.get(mid.saturating_add(1)..))
+            {
+                if let (Some(left_path), Some(right_path)) =
+                    (left.strip_prefix("a/"), right.strip_prefix("b/"))
+                {
+                    if left_path == right_path {
+                        return Ok((left_path.to_owned(), right_path.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    let (first_token, remainder) = take_first_diff_path_token(rest)?;
     let trimmed_rem = remainder.trim_start();
-    let (second_token, _) = take_diff_path_token(trimmed_rem)?;
+    let second_token = parse_trailing_diff_path_token(trimmed_rem)?;
     let old_path = strip_git_prefix(&first_token, "a/");
     let new_path = strip_git_prefix(&second_token, "b/");
     Ok((old_path, new_path))
 }
 
-fn take_diff_path_token(input: &str) -> Result<(String, &str), GitToolError> {
+fn take_first_diff_path_token(input: &str) -> Result<(String, &str), GitToolError> {
     if input.starts_with('"') {
-        let mut escaped = false;
-        let mut closing_idx = None;
-        for (byte_idx, character) in input.char_indices().skip(1) {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                closing_idx = Some(byte_idx);
-                break;
-            }
-        }
-        let close = closing_idx.ok_or_else(|| GitToolError::PatchError {
-            message: "unterminated quoted path in diff header".to_owned(),
-        })?;
-        let end_with_quote = close.saturating_add(1);
-        let quoted = input
-            .get(..end_with_quote)
-            .ok_or_else(|| GitToolError::PatchError {
-                message: "invalid quoted path slice".to_owned(),
-            })?;
-        let tail = input.get(end_with_quote..).unwrap_or_default();
-        return Ok((unquote_git_path(quoted)?, tail));
+        return take_quoted_diff_path_token(input);
+    }
+    if let Some((token, _tail)) = input.split_once(" \"b/") {
+        return Ok((
+            token.to_owned(),
+            input.get(token.len()..).unwrap_or_default(),
+        ));
     }
     if let Some((token, _tail)) = input.split_once(" b/") {
         return Ok((
@@ -549,6 +549,44 @@ fn take_diff_path_token(input: &str) -> Result<(String, &str), GitToolError> {
         return Ok((token.to_owned(), tail));
     }
     Ok((input.to_owned(), ""))
+}
+
+fn parse_trailing_diff_path_token(input: &str) -> Result<String, GitToolError> {
+    if input.starts_with('"') {
+        let (decoded, _) = take_quoted_diff_path_token(input)?;
+        return Ok(decoded);
+    }
+    // The second token extends to the end of the `diff --git` line so unquoted paths containing
+    // spaces (such as `b/my dir/file 1.bin` in binary/mode-only/empty-file diffs) stay intact.
+    Ok(input.to_owned())
+}
+
+fn take_quoted_diff_path_token(input: &str) -> Result<(String, &str), GitToolError> {
+    let mut escaped = false;
+    let mut closing_idx = None;
+    for (byte_idx, character) in input.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            closing_idx = Some(byte_idx);
+            break;
+        }
+    }
+    let close = closing_idx.ok_or_else(|| GitToolError::PatchError {
+        message: "unterminated quoted path in diff header".to_owned(),
+    })?;
+    let end_with_quote = close.saturating_add(1);
+    let quoted = input
+        .get(..end_with_quote)
+        .ok_or_else(|| GitToolError::PatchError {
+            message: "invalid quoted path slice".to_owned(),
+        })?;
+    let tail = input.get(end_with_quote..).unwrap_or_default();
+    Ok((unquote_git_path(quoted)?, tail))
 }
 
 fn parse_marker_path(raw: &str, prefix: &str) -> Result<Option<String>, GitToolError> {

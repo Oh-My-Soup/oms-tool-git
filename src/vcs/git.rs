@@ -5,7 +5,11 @@
 mod isolated;
 mod parse;
 
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 use oms_platform_fs_safe::{EntryKind, WorkspaceBoundary};
 use oms_sdk::CancelSignal;
@@ -18,11 +22,11 @@ use super::{
 };
 use crate::{
     diff::{
-        HunkSelection, HunkSpec, MAX_PARSED_DIFF_BYTES, build_selective_patch, format_text_patch,
-        parse_unified_diff, select_file_hunks,
+        HunkSelection, HunkSpec, MAX_PARSED_DIFF_BYTES, build_selective_patch_with_applied,
+        format_text_patch, join_patches, parse_unified_diff, select_file_hunks,
     },
     error::GitToolError,
-    process::{CommandRunner, CommandSpec},
+    process::{CommandRunner, CommandSpec, HARD_MAX_CAPTURE_BYTES, RawCommandOutput},
     safety::{
         CommitOid, SafeRepoPath, read_confined_utf8, stat_confined_entry,
         validate_commit_message_bytes,
@@ -82,6 +86,14 @@ pub struct GitBackend {
     config: VcsExecutionConfig,
 }
 
+#[derive(Debug, Clone)]
+struct PreparedSelectionStaging {
+    patch: String,
+    whole_paths: Vec<SafeRepoPath>,
+    staged_files: Vec<String>,
+    staged_hunk_count: usize,
+}
+
 impl GitBackend {
     /// Construct a new [`GitBackend`] bound to `boundary`.
     pub fn new(
@@ -124,6 +136,24 @@ impl GitBackend {
             .with_timeout(self.config.timeout)
             .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
         self.runner.run(spec, cancel).await
+    }
+
+    /// Run a read-only `git` command returning raw `stdout` bytes (for strict UTF-8/truncation checks).
+    async fn run_read_raw(
+        &self,
+        args: Vec<String>,
+        max_bytes: Option<usize>,
+        cancel: CancelSignal,
+    ) -> Result<RawCommandOutput, GitToolError> {
+        let mut full_args = Vec::with_capacity(args.len().saturating_add(SAFE_GIT_READ_ARGS.len()));
+        for setting in SAFE_GIT_READ_ARGS {
+            full_args.push((*setting).to_owned());
+        }
+        full_args.extend(args);
+        let spec = CommandSpec::new("git", self.boundary.as_path().to_path_buf(), full_args)
+            .with_timeout(self.config.timeout)
+            .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
+        self.runner.run_raw(spec, cancel).await
     }
 
     /// Run a mutating `git` command pinning fsmonitor, untracked-cache, and unsafe transports off.
@@ -317,6 +347,10 @@ impl GitBackend {
     }
 
     /// Read a tracked file's content at `HEAD` (`Ok(None)` if unborn or absent in `HEAD`).
+    ///
+    /// Fails closed on capture truncation ([`GitToolError::LimitExceeded`]) and binary/non-UTF-8
+    /// baseline blobs ([`GitToolError::StagingConflict`]) so attribution never operates on
+    /// silently truncated or lossily decoded baseline content.
     pub async fn read_head_file(
         &self,
         path: &SafeRepoPath,
@@ -325,15 +359,32 @@ impl GitBackend {
         let _contained = self.boundary.resolve(Path::new(path.as_str()))?;
         let spec = format!("HEAD:{}", path.as_str());
         let output = self
-            .run_read(vec!["show".to_owned(), spec], None, cancel)
+            .run_read_raw(vec!["show".to_owned(), spec], None, cancel)
             .await?;
         if output.exit_code != 0 {
             return Ok(None);
         }
-        Ok(Some(output.stdout))
+        if output.stdout_truncated {
+            return Err(GitToolError::LimitExceeded {
+                resource: "head_file_bytes",
+                actual: output.stdout.len().saturating_add(1),
+                limit: self.config.max_capture_bytes.min(HARD_MAX_CAPTURE_BYTES),
+            });
+        }
+        if output.stdout.contains(&0) {
+            return Err(GitToolError::StagingConflict {
+                message: format!("`{path}` at HEAD is a binary file; stage whole file explicitly"),
+            });
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| GitToolError::StagingConflict {
+            message: format!(
+                "`{path}` at HEAD is not valid UTF-8 text; stage whole file explicitly"
+            ),
+        })?;
+        Ok(Some(text))
     }
 
-    /// Stage whole workspace-relative files with `git add -- <paths...>`.
+    /// Stage whole workspace-relative files with `git add -A -- <paths...>`.
     pub async fn stage_paths(
         &self,
         paths: &[SafeRepoPath],
@@ -343,7 +394,7 @@ impl GitBackend {
             return Ok(());
         }
         self.verify_paths_in_workspace(paths)?;
-        let mut args = vec!["add".to_owned(), "--".to_owned()];
+        let mut args = vec!["add".to_owned(), "-A".to_owned(), "--".to_owned()];
         for path in paths {
             args.push(path.as_str().to_owned());
         }
@@ -381,13 +432,11 @@ impl GitBackend {
         Ok(())
     }
 
-    /// Selectively stage ONLY the requested files and hunks from the current worktree diff,
-    /// leaving all unrelated hunks and files untouched in the working tree!
-    pub async fn stage_hunks(
+    async fn prepare_selection_staging(
         &self,
         selections: &[HunkSelection],
         cancel: CancelSignal,
-    ) -> Result<StageHunksResult, GitToolError> {
+    ) -> Result<PreparedSelectionStaging, GitToolError> {
         if selections.is_empty() {
             return Err(GitToolError::PatchError {
                 message: "at least one hunk selection is required".to_owned(),
@@ -436,7 +485,7 @@ impl GitBackend {
                         include_untracked: true,
                         paths: missing_paths,
                     },
-                    cancel.clone(),
+                    cancel,
                 )
                 .await?;
             status_report
@@ -448,18 +497,15 @@ impl GitBackend {
         };
 
         let mut tracked_selections = Vec::new();
-        let mut untracked_whole_paths = Vec::new();
-        let mut synthetic_patches = Vec::new();
+        let mut untracked_by_path: BTreeMap<SafeRepoPath, Vec<HunkSelection>> = BTreeMap::new();
         let mut staged_files = Vec::new();
         let mut staged_hunk_count = 0usize;
 
         for selection in selections {
             if let Some(file_diff) = parsed.file(selection.path.as_str()) {
-                let selected_count = match &selection.hunks {
-                    HunkSpec::All => file_diff.hunks.len().max(1),
-                    spec => select_file_hunks(file_diff, spec)?.len(),
-                };
-                staged_hunk_count = staged_hunk_count.saturating_add(selected_count);
+                if !matches!(selection.hunks, HunkSpec::All) {
+                    let _validated = select_file_hunks(file_diff, &selection.hunks)?;
+                }
                 staged_files.push(selection.path.as_str().to_owned());
                 tracked_selections.push(selection.clone());
                 continue;
@@ -469,79 +515,177 @@ impl GitBackend {
                     message: format!("no unstaged changes found for `{}`", selection.path),
                 });
             }
-            let entry = stat_confined_entry(self.boundary.as_path(), &selection.path)?;
+            untracked_by_path
+                .entry(selection.path.clone())
+                .or_default()
+                .push(selection.clone());
+        }
+
+        let mut patch_parts = Vec::new();
+        let mut whole_paths_set: BTreeSet<SafeRepoPath> = BTreeSet::new();
+        let empty_committed = BTreeMap::new();
+
+        if !tracked_selections.is_empty() {
+            let tracked_plan = build_selective_patch_with_applied(
+                &parsed,
+                &tracked_selections,
+                &empty_committed,
+                true,
+            )?;
+            if !tracked_plan.patch.is_empty() {
+                patch_parts.push(tracked_plan.patch);
+            }
+            for indices in tracked_plan.selected_indices_by_file.values() {
+                staged_hunk_count = staged_hunk_count.saturating_add(indices.len().max(1));
+            }
+            for binary_path in tracked_plan.binary_whole_paths {
+                if whole_paths_set.insert(binary_path) {
+                    staged_hunk_count = staged_hunk_count.saturating_add(1);
+                }
+            }
+        }
+
+        for (untracked_path, file_selections) in untracked_by_path {
+            let entry = stat_confined_entry(self.boundary.as_path(), &untracked_path)?;
             match entry {
-                Some(info) if info.kind == EntryKind::File => match &selection.hunks {
-                    HunkSpec::All => {
-                        untracked_whole_paths.push(selection.path.clone());
-                        staged_files.push(selection.path.as_str().to_owned());
-                        staged_hunk_count = staged_hunk_count.saturating_add(1);
-                    }
-                    other_spec => {
+                Some(info) if info.kind == EntryKind::File => {
+                    let all_whole = file_selections
+                        .iter()
+                        .all(|sel| matches!(sel.hunks, HunkSpec::All));
+                    if all_whole {
+                        if whole_paths_set.insert(untracked_path.clone()) {
+                            staged_hunk_count = staged_hunk_count.saturating_add(1);
+                        }
+                        staged_files.push(untracked_path.as_str().to_owned());
+                    } else {
                         let content = read_confined_utf8(
                             self.boundary.as_path(),
-                            &selection.path,
+                            &untracked_path,
                             MAX_PARSED_DIFF_BYTES,
                             "untracked_file_bytes",
                         )?;
-                        let full_patch = format_text_patch(&selection.path, None, Some(&content));
+                        let full_patch = format_text_patch(&untracked_path, None, Some(&content));
                         let synthetic_parsed = parse_unified_diff(&full_patch)?;
-                        let synthetic_file = synthetic_parsed
-                            .file(selection.path.as_str())
-                            .ok_or_else(|| GitToolError::PatchError {
-                                message: format!(
-                                    "failed constructing synthetic diff for `{}`",
-                                    selection.path
-                                ),
-                            })?;
-                        let chosen = select_file_hunks(synthetic_file, other_spec)?;
-                        let synthetic_slice = build_selective_patch(
+                        let synthetic_plan = build_selective_patch_with_applied(
                             &synthetic_parsed,
-                            &[HunkSelection {
-                                path: selection.path.clone(),
-                                hunks: other_spec.clone(),
-                            }],
+                            &file_selections,
+                            &empty_committed,
+                            true,
                         )?;
-                        synthetic_patches.push(synthetic_slice);
-                        staged_files.push(selection.path.as_str().to_owned());
-                        staged_hunk_count = staged_hunk_count.saturating_add(chosen.len().max(1));
+                        if !synthetic_plan.patch.is_empty() {
+                            patch_parts.push(synthetic_plan.patch);
+                        }
+                        let selected_hunks = synthetic_plan
+                            .selected_indices_by_file
+                            .values()
+                            .fold(0usize, |acc, set| acc.saturating_add(set.len()));
+                        staged_hunk_count = staged_hunk_count.saturating_add(selected_hunks.max(1));
+                        staged_files.push(untracked_path.as_str().to_owned());
                     }
-                },
+                }
                 Some(info) if info.kind == EntryKind::Symlink => {
                     return Err(GitToolError::workspace_escape(format!(
-                        "symlink blocked while staging `{}`",
-                        selection.path
+                        "symlink blocked while staging `{untracked_path}`"
                     )));
                 }
                 _ => {
                     return Err(GitToolError::PatchError {
-                        message: format!("no unstaged regular file found for `{}`", selection.path),
+                        message: format!("no unstaged regular file found for `{untracked_path}`"),
                     });
                 }
             }
         }
 
-        let mut total_patch_bytes = 0usize;
-        if !tracked_selections.is_empty() {
-            let patch = build_selective_patch(&parsed, &tracked_selections)?;
-            total_patch_bytes = total_patch_bytes.saturating_add(patch.len());
-            self.stage_patch(&patch, cancel.clone()).await?;
-        }
-        for synthetic in &synthetic_patches {
-            total_patch_bytes = total_patch_bytes.saturating_add(synthetic.len());
-            self.stage_patch(synthetic, cancel.clone()).await?;
-        }
-        if !untracked_whole_paths.is_empty() {
-            self.stage_paths(&untracked_whole_paths, cancel).await?;
-        }
-
         staged_files.sort();
         staged_files.dedup();
-        Ok(StageHunksResult {
+        Ok(PreparedSelectionStaging {
+            patch: join_patches(&patch_parts),
+            whole_paths: whole_paths_set.into_iter().collect(),
             staged_files,
             staged_hunk_count,
-            patch_bytes: total_patch_bytes,
         })
+    }
+
+    /// Selectively stage ONLY the requested files and hunks from the current worktree diff,
+    /// leaving all unrelated hunks and files untouched in the working tree!
+    pub async fn stage_hunks(
+        &self,
+        selections: &[HunkSelection],
+        cancel: CancelSignal,
+    ) -> Result<StageHunksResult, GitToolError> {
+        let prepared = self
+            .prepare_selection_staging(selections, cancel.clone())
+            .await?;
+        let patch_bytes = prepared.patch.len();
+        if !prepared.patch.is_empty() {
+            self.stage_patch(&prepared.patch, cancel.clone()).await?;
+        }
+        if !prepared.whole_paths.is_empty() {
+            self.stage_paths(&prepared.whole_paths, cancel).await?;
+        }
+        Ok(StageHunksResult {
+            staged_files: prepared.staged_files,
+            staged_hunk_count: prepared.staged_hunk_count,
+            patch_bytes,
+        })
+    }
+
+    /// Commit ONLY the explicitly selected files and hunks via an isolated temporary
+    /// `GIT_INDEX_FILE`, preserving any unrelated pre-existing staged edits in `.git/index`!
+    ///
+    /// Fails closed before creating a commit if any selected path already has pre-existing
+    /// staged edits in `.git/index`.
+    pub async fn commit_selections(
+        &self,
+        selections: &[HunkSelection],
+        request: &CommitRequest,
+        cancel: CancelSignal,
+    ) -> Result<CommitResult, GitToolError> {
+        if selections.is_empty() {
+            return Err(GitToolError::PatchError {
+                message: "at least one hunk selection is required".to_owned(),
+            });
+        }
+        let selected_paths: Vec<SafeRepoPath> = selections
+            .iter()
+            .map(|sel| sel.path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.verify_paths_in_workspace(&selected_paths)?;
+
+        let status = self
+            .status(
+                &StatusRequest {
+                    include_untracked: true,
+                    paths: selected_paths,
+                },
+                cancel.clone(),
+            )
+            .await?;
+        for entry in &status.entries {
+            let is_staged =
+                entry.index_status != ' ' && entry.index_status != '?' && entry.index_status != '!';
+            if is_staged {
+                return Err(GitToolError::StagingConflict {
+                    message: format!(
+                        "selected file `{}` already has pre-existing staged changes in the Git index",
+                        entry.path
+                    ),
+                });
+            }
+        }
+
+        let prepared = self
+            .prepare_selection_staging(selections, cancel.clone())
+            .await?;
+        self.commit_isolated_patch_with_paths(
+            &prepared.patch,
+            &prepared.whole_paths,
+            request,
+            cancel,
+        )
+        .await
     }
 
     /// Create a Git commit using `--file=-` (`stdin`) so commit messages can never inject flags.

@@ -147,6 +147,156 @@ fn resolve_target_changelog(
     }
 }
 
+/// Validated preflight state shared between `dry_run` and [`execute_multi_commit`].
+pub(crate) struct MultiCommitPreflight {
+    pub(crate) preflight_diff: ParsedDiff,
+    pub(crate) execution_order: Vec<usize>,
+    pub(crate) planned_changelog_targets: BTreeMap<usize, SafeRepoPath>,
+}
+
+/// Perform full transactional preflight validation for a [`MultiCommitSplit`] without mutating
+/// the repository: validates `CS-60` messages, DAG order, hunk selections (including untracked
+/// files), cross-commit `selections` vs `changelog` collisions, changelog cleanliness (refusing
+/// any pre-existing staged, unstaged, untracked, or conflicted edits on `target_changelog`), and
+/// Git index compatibility on selected paths.
+pub(crate) async fn preflight_multi_commit_split(
+    backend: &VcsBackend,
+    split: &MultiCommitSplit,
+    policy: CommitLintPolicy,
+    cancel: CancelSignal,
+) -> Result<MultiCommitPreflight, GitToolError> {
+    let preflight_diff = build_multi_commit_preflight_diff(backend, split, cancel.clone()).await?;
+    let execution_order = split.validate_and_order(policy, Some(&preflight_diff))?;
+
+    if !backend.supports(VcsFeature::HunkStaging) {
+        for &step_idx in &execution_order {
+            if let Some(plan) = split.commits.get(step_idx) {
+                for selection in &plan.selections {
+                    if !matches!(selection.hunks, HunkSpec::All) {
+                        return Err(GitToolError::UnsupportedOperation {
+                            operation: "sub_file_hunk_multi_commit",
+                            backend: backend.kind().as_str(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect every path selected across ALL commits in the split first so cross-commit
+    // collisions between `selections` and `changelog` are rejected before any mutation.
+    let mut selected_path_owners: BTreeMap<SafeRepoPath, usize> = BTreeMap::new();
+    let mut split_paths: BTreeSet<SafeRepoPath> = BTreeSet::new();
+    for &step_idx in &execution_order {
+        if let Some(plan) = split.commits.get(step_idx) {
+            for selection in &plan.selections {
+                selected_path_owners
+                    .entry(selection.path.clone())
+                    .or_insert(step_idx);
+                split_paths.insert(selection.path.clone());
+            }
+        }
+    }
+
+    // Preflight all planned changelog updates and reject both same-commit and cross-commit
+    // collisions against `selections`.
+    let mut planned_changelog_targets: BTreeMap<usize, SafeRepoPath> = BTreeMap::new();
+    let mut simulated_changelogs: BTreeMap<SafeRepoPath, String> = BTreeMap::new();
+    let mut changelog_targets: BTreeSet<SafeRepoPath> = BTreeSet::new();
+
+    for &step_idx in &execution_order {
+        let Some(plan) = split.commits.get(step_idx) else {
+            continue;
+        };
+        if let Some(changelog_plan) = &plan.changelog {
+            let target_changelog = resolve_target_changelog(backend, plan, changelog_plan)?;
+            if let Some(&selected_step_idx) = selected_path_owners.get(&target_changelog) {
+                let message = if selected_step_idx == step_idx {
+                    format!(
+                        "commit {step_idx} specifies `{target_changelog}` in both `selections` and `changelog`"
+                    )
+                } else {
+                    format!(
+                        "changelog target `{target_changelog}` in commit {step_idx} collides with selection in commit {selected_step_idx}"
+                    )
+                };
+                return Err(GitToolError::InvalidCommitPlan { message });
+            }
+            let current = if let Some(cached) = simulated_changelogs.get(&target_changelog) {
+                cached.clone()
+            } else {
+                read_confined_utf8(
+                    backend.boundary().as_path(),
+                    &target_changelog,
+                    MAX_CHANGELOG_BYTES,
+                    "changelog_bytes",
+                )?
+            };
+            let simulated =
+                apply_changelog_update(&current, &target_changelog, &changelog_plan.update)?;
+            simulated_changelogs.insert(target_changelog.clone(), simulated.rendered);
+            changelog_targets.insert(target_changelog.clone());
+            split_paths.insert(target_changelog.clone());
+            planned_changelog_targets.insert(step_idx, target_changelog);
+        }
+    }
+
+    // Fail closed BEFORE mutating any file or commit if:
+    // 1. Any target changelog already has pre-existing uncommitted (staged, unstaged, untracked,
+    //    or conflicted) edits that would otherwise be swept into the changelog commit; OR
+    // 2. On Git, any file claimed by the split already has pre-existing staged edits in `.git/index`
+    //    (unrelated staged files remain completely untouched!).
+    let check_paths: Vec<SafeRepoPath> = if backend.supports(VcsFeature::HunkStaging) {
+        split_paths.iter().cloned().collect()
+    } else {
+        changelog_targets.iter().cloned().collect()
+    };
+    if !check_paths.is_empty() {
+        let status = backend
+            .status(
+                &StatusRequest {
+                    include_untracked: true,
+                    paths: check_paths,
+                },
+                cancel,
+            )
+            .await?;
+        for entry in &status.entries {
+            let is_changelog_target = changelog_targets.iter().any(|target| {
+                target.as_str() == entry.path
+                    || entry.original_path.as_deref() == Some(target.as_str())
+            });
+            if is_changelog_target {
+                return Err(GitToolError::StagingConflict {
+                    message: format!(
+                        "changelog target `{}` has pre-existing uncommitted edits; commit or stash them before running multi-commit changelog updates",
+                        entry.path
+                    ),
+                });
+            }
+            if backend.supports(VcsFeature::HunkStaging) {
+                let is_staged = entry.index_status != ' '
+                    && entry.index_status != '?'
+                    && entry.index_status != '!';
+                if is_staged {
+                    return Err(GitToolError::StagingConflict {
+                        message: format!(
+                            "file `{}` selected by multi-commit split already has pre-existing staged changes in the Git index",
+                            entry.path
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(MultiCommitPreflight {
+        preflight_diff,
+        execution_order,
+        planned_changelog_targets,
+    })
+}
+
 /// Execute a validated [`MultiCommitSplit`] sequentially in topological dependency order.
 ///
 /// Validates EVERY commit's `CS-60` message, DAG order, hunk selections (including untracked
@@ -166,92 +316,11 @@ pub async fn execute_multi_commit(
         auth.validate()?;
     }
 
-    let preflight_diff = build_multi_commit_preflight_diff(backend, split, cancel.clone()).await?;
-    let execution_order = split.validate_and_order(policy, Some(&preflight_diff))?;
-
-    if !backend.supports(VcsFeature::HunkStaging) {
-        for &step_idx in &execution_order {
-            if let Some(plan) = split.commits.get(step_idx) {
-                for selection in &plan.selections {
-                    if !matches!(selection.hunks, HunkSpec::All) {
-                        return Err(GitToolError::UnsupportedOperation {
-                            operation: "sub_file_hunk_multi_commit",
-                            backend: backend.kind().as_str(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // Preflight all planned changelog updates and collect every path this split touches.
-    let mut planned_changelog_targets: BTreeMap<usize, SafeRepoPath> = BTreeMap::new();
-    let mut simulated_changelogs: BTreeMap<SafeRepoPath, String> = BTreeMap::new();
-    let mut split_paths: BTreeSet<SafeRepoPath> = BTreeSet::new();
-
-    for &step_idx in &execution_order {
-        let Some(plan) = split.commits.get(step_idx) else {
-            continue;
-        };
-        for selection in &plan.selections {
-            split_paths.insert(selection.path.clone());
-        }
-        if let Some(changelog_plan) = &plan.changelog {
-            let target_changelog = resolve_target_changelog(backend, plan, changelog_plan)?;
-            if plan
-                .selections
-                .iter()
-                .any(|sel| sel.path == target_changelog)
-            {
-                return Err(GitToolError::InvalidCommitPlan {
-                    message: format!(
-                        "commit {step_idx} specifies `{target_changelog}` in both `selections` and `changelog`"
-                    ),
-                });
-            }
-            let current = if let Some(cached) = simulated_changelogs.get(&target_changelog) {
-                cached.clone()
-            } else {
-                read_confined_utf8(
-                    backend.boundary().as_path(),
-                    &target_changelog,
-                    MAX_CHANGELOG_BYTES,
-                    "changelog_bytes",
-                )?
-            };
-            let simulated =
-                apply_changelog_update(&current, &target_changelog, &changelog_plan.update)?;
-            simulated_changelogs.insert(target_changelog.clone(), simulated.rendered);
-            split_paths.insert(target_changelog.clone());
-            planned_changelog_targets.insert(step_idx, target_changelog);
-        }
-    }
-
-    // On Git, fail closed BEFORE creating commit 0 if any file claimed by the split already has
-    // pre-existing staged edits in `.git/index` (unrelated staged files remain untouched!).
-    if backend.supports(VcsFeature::HunkStaging) && !split_paths.is_empty() {
-        let status = backend
-            .status(
-                &StatusRequest {
-                    include_untracked: true,
-                    paths: split_paths.iter().cloned().collect(),
-                },
-                cancel.clone(),
-            )
-            .await?;
-        for entry in &status.entries {
-            let is_staged =
-                entry.index_status != ' ' && entry.index_status != '?' && entry.index_status != '!';
-            if is_staged {
-                return Err(GitToolError::StagingConflict {
-                    message: format!(
-                        "file `{}` selected by multi-commit split already has pre-existing staged changes in the Git index",
-                        entry.path
-                    ),
-                });
-            }
-        }
-    }
+    let MultiCommitPreflight {
+        preflight_diff,
+        execution_order,
+        planned_changelog_targets,
+    } = preflight_multi_commit_split(backend, split, policy, cancel.clone()).await?;
 
     let mut created_commits = Vec::with_capacity(execution_order.len());
     let mut updated_changelogs = Vec::new();

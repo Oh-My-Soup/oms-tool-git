@@ -180,15 +180,48 @@ impl CommandOutput {
     }
 }
 
+/// Captured subprocess output preserving raw `stdout` bytes alongside truncation flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCommandOutput {
+    /// Exit status code (`-1` when killed by signal).
+    pub exit_code: i32,
+    /// Exact raw `stdout` bytes (not lossily decoded).
+    pub stdout: Vec<u8>,
+    /// UTF-8 decoded `stderr`.
+    pub stderr: String,
+    /// `true` when `stdout` exceeded `max_capture_bytes`.
+    pub stdout_truncated: bool,
+    /// `true` when `stderr` exceeded `max_capture_bytes`.
+    pub stderr_truncated: bool,
+}
+
 /// Async abstraction for spawning VCS commands, allowing deterministic offline mocking in tests.
 #[async_trait]
 pub trait CommandRunner: Send + Sync + std::fmt::Debug {
-    /// Execute `spec` with cooperative cancellation.
+    /// Execute `spec` with cooperative cancellation, returning UTF-8 decoded output.
     async fn run(
         &self,
         spec: CommandSpec,
         cancel: CancelSignal,
     ) -> Result<CommandOutput, GitToolError>;
+
+    /// Execute `spec` with cooperative cancellation, preserving raw `stdout` bytes without
+    /// lossy UTF-8 replacement so callers reading baseline file blobs can fail closed on binary
+    /// or non-UTF-8 content.
+    async fn run_raw(
+        &self,
+        spec: CommandSpec,
+        cancel: CancelSignal,
+    ) -> Result<RawCommandOutput, GitToolError> {
+        let output = self.run(spec, cancel).await?;
+        Ok(RawCommandOutput {
+            exit_code: output.exit_code,
+            stdout: output.stdout.into_bytes(),
+            stderr: output.stderr,
+            stdout_truncated: output.stdout_truncated,
+            stderr_truncated: output.stderr_truncated,
+        })
+    }
 }
 
 /// Production [`CommandRunner`] backed by [`oms_confinement::spawn_clean_env`] and
@@ -201,8 +234,23 @@ impl CommandRunner for TokioCommandRunner {
     async fn run(
         &self,
         spec: CommandSpec,
-        mut cancel: CancelSignal,
+        cancel: CancelSignal,
     ) -> Result<CommandOutput, GitToolError> {
+        let raw = self.run_raw(spec, cancel).await?;
+        Ok(CommandOutput {
+            exit_code: raw.exit_code,
+            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+            stderr: raw.stderr,
+            stdout_truncated: raw.stdout_truncated,
+            stderr_truncated: raw.stderr_truncated,
+        })
+    }
+
+    async fn run_raw(
+        &self,
+        spec: CommandSpec,
+        mut cancel: CancelSignal,
+    ) -> Result<RawCommandOutput, GitToolError> {
         if cancel.is_cancelled() {
             return Err(GitToolError::Cancelled);
         }
@@ -307,9 +355,9 @@ impl CommandRunner for TokioCommandRunner {
                 }
             };
 
-        Ok(CommandOutput {
+        Ok(RawCommandOutput {
             exit_code: wait_result.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stdout: stdout_bytes,
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             stdout_truncated,
             stderr_truncated,

@@ -716,6 +716,31 @@ impl VcsBackend {
         }
     }
 
+    /// Commit ONLY the explicitly selected files/hunks.
+    ///
+    /// On Git, isolates the commit inside a temporary `GIT_INDEX_FILE` so unrelated pre-existing
+    /// staged edits in `.git/index` are preserved untouched. On Jujutsu, supports whole-file
+    /// selections (`HunkSpec::All`) via `jj commit -- <paths...>` and fails closed on sub-file
+    /// hunk selections.
+    pub async fn commit_selections(
+        &self,
+        selections: &[HunkSelection],
+        request: &CommitRequest,
+        cancel: CancelSignal,
+    ) -> Result<CommitResult, GitToolError> {
+        if selections.len() > MAX_PATHS_PER_REQUEST {
+            return Err(GitToolError::LimitExceeded {
+                resource: "hunk_selections",
+                actual: selections.len(),
+                limit: MAX_PATHS_PER_REQUEST,
+            });
+        }
+        match self {
+            Self::Git(backend) => backend.commit_selections(selections, request, cancel).await,
+            Self::Jj(backend) => backend.commit_selections(selections, request, cancel).await,
+        }
+    }
+
     /// Execute a selective commit on Git using an isolated temporary `GIT_INDEX_FILE` initialized
     /// from `HEAD` plus `patch_text`, leaving the repository's shared index and any unrelated
     /// worktree modifications completely untouched!

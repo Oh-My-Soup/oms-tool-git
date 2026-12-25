@@ -15,7 +15,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::execute::build_multi_commit_preflight_diff;
+pub(crate) use self::execute::preflight_multi_commit_split;
 pub use self::{
     execute::execute_multi_commit,
     planner::{

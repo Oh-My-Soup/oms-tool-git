@@ -131,7 +131,7 @@ pub(super) fn attribute_file_records(
         });
     }
 
-    let start_idx = find_active_record_start(head_content, &head_lines, file_records);
+    let start_idx = find_active_record_start(head_content, &head_lines, &work_lines, file_records);
     let active_records = file_records.get(start_idx..).unwrap_or_default();
 
     if active_records.iter().any(|record| record.snapshot_elided) {
@@ -143,7 +143,8 @@ pub(super) fn attribute_file_records(
     }
 
     let steps = build_history_steps(&head_lines, active_records, &work_lines);
-    let items = replay_steps(&head_lines, &steps, &work_lines)?;
+    let replayed = replay_steps(&head_lines, &steps, &work_lines)?;
+    let items = reanchor_same_scope_head_roundtrips(&replayed, scope);
     let (hunks, selected_lines) = derive_hunks_and_select(&items, scope);
 
     let mut own_hunk_count = 0usize;
@@ -283,8 +284,11 @@ struct EditStep {
 fn find_active_record_start(
     head_content: Option<&str>,
     head_lines: &[String],
+    work_lines: &[String],
     records: &[&ChangeRecord],
 ) -> usize {
+    // Pass 1: Prefer an exact HEAD anchor scanning newest-to-oldest so any record that starts
+    // from or lands exactly on HEAD anchors the post-HEAD history without heuristics.
     for (idx, record) in records.iter().enumerate().rev() {
         if record.snapshot_elided {
             continue;
@@ -297,26 +301,94 @@ fn find_active_record_start(
         if record.before.is_some() == head_content.is_some() && before_lines == head_lines {
             return idx;
         }
-        if record_already_in_head(&before_lines, &after_lines, head_lines) {
+    }
+
+    // Pass 2: No exact HEAD anchor exists (e.g. an external commit landed both a prior agent
+    // edit and additional external edits into HEAD). When HEAD does not exist (`None`), a record
+    // whose `after` still exists cannot have been committed into HEAD.
+    if head_content.is_none() {
+        return 0;
+    }
+
+    let split_records: Vec<(bool, Vec<String>, Vec<String>)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.snapshot_elided || record.after.is_none(),
+                split_content_lines(record.before.as_deref()),
+                split_content_lines(record.after.as_deref()),
+            )
+        })
+        .collect();
+
+    for idx in (0..records.len()).rev() {
+        let Some((skip, before_lines, after_lines)) = split_records.get(idx) else {
+            continue;
+        };
+        if *skip {
+            continue;
+        }
+        let mut chain_start = idx;
+        while chain_start > 0 {
+            let prev_idx = chain_start.saturating_sub(1);
+            let Some((prev_skip, _, prev_after)) = split_records.get(prev_idx) else {
+                break;
+            };
+            let Some((_, cur_before, _)) = split_records.get(chain_start) else {
+                break;
+            };
+            if *prev_skip || prev_after != cur_before {
+                break;
+            }
+            chain_start = prev_idx;
+        }
+        let Some((_, chain_before, _)) = split_records.get(chain_start) else {
+            continue;
+        };
+
+        // Only treat a record prefix as stale pre-commit history when:
+        // 1. Both this step and its contiguous preceding chain moved strictly toward HEAD; AND
+        // 2. HEAD lies on a shortest edit path between `record.after` and `work_lines`, proving
+        //    the working tree inherited HEAD's post-record commit rather than carrying
+        //    uncommitted edits shared with `record.after`.
+        if record_already_in_head(before_lines, after_lines, head_lines)
+            && record_already_in_head(chain_before, after_lines, head_lines)
+            && head_between_after_and_work(after_lines, head_lines, work_lines)
+        {
             return idx.saturating_add(1);
         }
     }
     0
 }
 
-/// Returns `true` when 100% of a record's edit (`rec_before -> rec_after`) is already contained
-/// in `head` (i.e. lies strictly on a shortest edit path from `rec_before` to `head`), which
-/// identifies stale pre-commit records after an external commit moved `HEAD` forward.
+/// Returns `true` when 100% of a non-empty edit (`rec_before -> rec_after`) is already contained
+/// in `head` (i.e. lies strictly on a shortest edit path from `rec_before` to `head`).
 fn record_already_in_head(rec_before: &[String], rec_after: &[String], head: &[String]) -> bool {
     let edit_cost = region_edit_cost(&compute_changed_regions(rec_before, rec_after));
     if edit_cost == 0 {
-        return true;
+        return false;
     }
     let before_to_head = region_edit_cost(&compute_changed_regions(rec_before, head));
     let after_to_head = region_edit_cost(&compute_changed_regions(rec_after, head));
     before_to_head
         .checked_sub(after_to_head)
         .is_some_and(|delta| delta == edit_cost)
+}
+
+/// Returns `true` when `head` lies on a shortest edit path between `rec_after` and `work`
+/// (`d(rec_after, head) + d(head, work) == d(rec_after, work)`), distinguishing an external
+/// commit that moved HEAD forward from an uncommitted cleanup/revert edit that moved closer to
+/// HEAD while leaving uncommitted edits shared between `rec_after` and `work`.
+fn head_between_after_and_work(rec_after: &[String], head: &[String], work: &[String]) -> bool {
+    let after_to_head = region_edit_cost(&compute_changed_regions(rec_after, head));
+    if after_to_head == 0 {
+        return true;
+    }
+    let head_to_work = region_edit_cost(&compute_changed_regions(head, work));
+    let after_to_work = region_edit_cost(&compute_changed_regions(rec_after, work));
+    after_to_head
+        .checked_add(head_to_work)
+        .is_some_and(|sum| sum == after_to_work)
 }
 
 fn region_edit_cost(regions: &[crate::diff::DiffRegion]) -> usize {
@@ -515,6 +587,86 @@ fn dead_non_head_crosses_scope(item: &LineItem, scope: &BTreeSet<AgentId>) -> bo
             .iter()
             .any(|replaced| replaced.is_in_scope(scope))
     }
+}
+
+fn item_pure_scope_side(item: &LineItem, scope: &BTreeSet<AgentId>) -> Option<bool> {
+    let is_anchor = item.alive && item.head_index.is_some();
+    if is_anchor {
+        return None;
+    }
+    let is_deleted_head = !item.alive && item.head_index.is_some();
+    if is_deleted_head {
+        let del_actor = item.deleted_by.as_ref()?;
+        return Some(del_actor.is_in_scope(scope));
+    }
+    let is_added_line = item.alive && item.head_index.is_none();
+    if is_added_line {
+        let ins_in_scope = item.inserted_by.is_in_scope(scope);
+        let crosses = item.replaced_actors.iter().any(|replaced| {
+            !matches!(replaced, Actor::Head) && replaced.is_in_scope(scope) != ins_in_scope
+        });
+        return (!crosses).then_some(ins_in_scope);
+    }
+    if dead_non_head_crosses_scope(item, scope) {
+        return None;
+    }
+    Some(item.inserted_by.is_in_scope(scope))
+}
+
+/// Restore pure single-scope roundtrip edits of HEAD lines (e.g. an agent editing a line and
+/// later reverting that same line back to its original HEAD text) back to live HEAD anchors so
+/// an unrelated adjacent edit by another actor is not falsely merged into an entangled hunk.
+fn reanchor_same_scope_head_roundtrips(
+    items: &[LineItem],
+    scope: &BTreeSet<AgentId>,
+) -> Vec<LineItem> {
+    let mut output = Vec::with_capacity(items.len());
+    let mut idx = 0usize;
+
+    while let Some(current) = items.get(idx) {
+        let Some(side) = item_pure_scope_side(current, scope) else {
+            output.push(current.clone());
+            idx = idx.saturating_add(1);
+            continue;
+        };
+
+        let run_start = idx;
+        idx = idx.saturating_add(1);
+        while let Some(next_item) = items.get(idx) {
+            if item_pure_scope_side(next_item, scope) == Some(side) {
+                idx = idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let run = items.get(run_start..idx).unwrap_or_default();
+
+        let deleted_head_texts: Vec<&str> = run
+            .iter()
+            .filter(|item| !item.alive && item.head_index.is_some())
+            .map(|item| item.text.as_str())
+            .collect();
+        let live_added_texts: Vec<&str> = run
+            .iter()
+            .filter(|item| item.alive && item.head_index.is_none())
+            .map(|item| item.text.as_str())
+            .collect();
+
+        if !deleted_head_texts.is_empty() && deleted_head_texts == live_added_texts {
+            for item in run {
+                if !item.alive && item.head_index.is_some() {
+                    let mut restored = item.clone();
+                    restored.alive = true;
+                    restored.deleted_by = None;
+                    output.push(restored);
+                }
+            }
+        } else {
+            output.extend(run.iter().cloned());
+        }
+    }
+
+    output
 }
 
 fn is_noop_roundtrip_hunk(ops: &[AttributedOp]) -> bool {

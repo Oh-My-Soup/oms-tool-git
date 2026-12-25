@@ -24,7 +24,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use self::{
-    redact::{sanitize_agent_plan, sanitize_changelog_report, sanitize_diff_result},
+    redact::{
+        sanitize_agent_plan, sanitize_branch_result, sanitize_changelog_report,
+        sanitize_commit_result, sanitize_diff_result, sanitize_lint_report, sanitize_log_entries,
+        sanitize_multi_commit_result, sanitize_stage_hunks_result, sanitize_status_report,
+        scrub_json_strings,
+    },
     schema::{
         BranchOpKind, GitToolInput, build_capabilities, build_footprint, git_tool_input_schema,
         parse_safe_paths, resolve_commit_message,
@@ -36,8 +41,8 @@ use crate::{
         detect_changelog_boundaries,
     },
     conventional::{
-        CommitLintPolicy, MultiCommitSplit, build_multi_commit_preflight_diff,
-        execute_multi_commit, lint_commit_message_with_policy,
+        CommitLintPolicy, MultiCommitSplit, execute_multi_commit, lint_commit_message_with_policy,
+        preflight_multi_commit_split,
     },
     error::{GitToolError, scrub_secrets, truncate_utf8_bytes},
     journal::{AgentSelectivePlan, ChangeJournal, MAX_JOURNAL_SNAPSHOT_BYTES},
@@ -228,16 +233,18 @@ impl GitTool {
                         cancel,
                     )
                     .await?;
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_report = sanitize_status_report(report, cap);
                 let text = format!(
                     "backend: {} | branch: {} | staged: {} unstaged: {} untracked: {} conflicted: {}",
-                    report.backend.as_str(),
-                    report.branch.as_deref().unwrap_or("(detached)"),
-                    report.summary.staged,
-                    report.summary.unstaged,
-                    report.summary.untracked,
-                    report.summary.conflicted
+                    sanitized_report.backend.as_str(),
+                    sanitized_report.branch.as_deref().unwrap_or("(detached)"),
+                    sanitized_report.summary.staged,
+                    sanitized_report.summary.unstaged,
+                    sanitized_report.summary.untracked,
+                    sanitized_report.summary.conflicted
                 );
-                structured_output(self.capped_text(&text), &report)
+                structured_output(self.capped_text(&text), &sanitized_report)
             }
 
             GitToolInput::Diff {
@@ -293,16 +300,18 @@ impl GitTool {
                         cancel,
                     )
                     .await?;
-                let text = if entries.is_empty() {
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_entries = sanitize_log_entries(entries, cap);
+                let text = if sanitized_entries.is_empty() {
                     "(no commits)".to_owned()
                 } else {
-                    entries
+                    sanitized_entries
                         .iter()
                         .map(|entry| format!("{} {}", entry.short_oid, entry.subject))
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                structured_output(self.capped_text(&text), &entries)
+                structured_output(self.capped_text(&text), &sanitized_entries)
             }
 
             GitToolInput::StageHunks {
@@ -354,7 +363,9 @@ impl GitTool {
                     staged.staged_hunk_count,
                     staged.staged_files.len()
                 );
-                structured_output(self.capped_text(&text), &staged)
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_staged = sanitize_stage_hunks_result(staged, cap);
+                structured_output(self.capped_text(&text), &sanitized_staged)
             }
 
             GitToolInput::Commit {
@@ -393,6 +404,14 @@ impl GitTool {
                     auth.validate()?;
                 }
 
+                let commit_request = CommitRequest {
+                    message: rendered_message,
+                    author,
+                    allow_empty: allow_empty.unwrap_or(false),
+                    amend: amend.unwrap_or(false),
+                    no_verify: no_verify.unwrap_or(false),
+                    paths: Vec::new(),
+                };
                 let commit_result = if let Some(raw_agent) = agent_id {
                     let agent = AgentId::new(raw_agent)?;
                     let plan = self
@@ -405,47 +424,29 @@ impl GitTool {
                         )
                         .await?;
                     backend
-                        .commit_isolated_patch(
-                            &plan.combined_patch,
-                            &CommitRequest {
-                                message: rendered_message,
-                                author,
-                                allow_empty: allow_empty.unwrap_or(false),
-                                amend: amend.unwrap_or(false),
-                                no_verify: no_verify.unwrap_or(false),
-                                paths: Vec::new(),
-                            },
-                            cancel,
-                        )
+                        .commit_isolated_patch(&plan.combined_patch, &commit_request, cancel)
+                        .await?
+                } else if !selections.is_empty() {
+                    backend
+                        .commit_selections(&selections, &commit_request, cancel)
                         .await?
                 } else {
-                    if !selections.is_empty() {
-                        let _staged = backend.stage_hunks(&selections, cancel.clone()).await?;
-                    }
-                    backend
-                        .commit(
-                            &CommitRequest {
-                                message: rendered_message,
-                                author,
-                                allow_empty: allow_empty.unwrap_or(false),
-                                amend: amend.unwrap_or(false),
-                                no_verify: no_verify.unwrap_or(false),
-                                paths: Vec::new(),
-                            },
-                            cancel,
-                        )
-                        .await?
+                    backend.commit(&commit_request, cancel).await?
                 };
 
-                let details = json!({
-                    "commit": commit_result,
-                    "lint": lint_report,
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_commit = sanitize_commit_result(commit_result, cap);
+                let sanitized_lint = sanitize_lint_report(lint_report, cap);
+                let mut details = json!({
+                    "commit": sanitized_commit,
+                    "lint": sanitized_lint,
                 });
-                let oid_str = commit_result
+                scrub_json_strings(&mut details);
+                let oid_str = sanitized_commit
                     .oid
                     .as_ref()
                     .map_or("(unknown)", |oid| oid.short());
-                let text = format!("committed {oid_str}: {}", commit_result.subject);
+                let text = format!("committed {oid_str}: {}", sanitized_commit.subject);
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
                         text: self.capped_text(&text),
@@ -491,19 +492,19 @@ impl GitTool {
                 };
 
                 if dry_run.unwrap_or(false) {
-                    let preflight_diff =
-                        build_multi_commit_preflight_diff(&backend, &split, cancel).await?;
-                    let order =
-                        split.validate_and_order(self.lint_policy(), Some(&preflight_diff))?;
+                    let preflight =
+                        preflight_multi_commit_split(&backend, &split, self.lint_policy(), cancel)
+                            .await?;
                     let text = format!(
                         "validated multi-commit plan ({} commits, dry_run=true)",
-                        order.len()
+                        preflight.execution_order.len()
                     );
-                    let details = json!({
+                    let mut details = json!({
                         "dry_run": true,
-                        "execution_order": order,
+                        "execution_order": preflight.execution_order,
                         "plan": split,
                     });
+                    scrub_json_strings(&mut details);
                     return Ok(ToolOutput {
                         content_blocks: vec![ContentBlock::Text {
                             text: self.capped_text(&text),
@@ -524,7 +525,9 @@ impl GitTool {
                 )
                 .await?;
                 let text = format!("created {} split commit(s)", result.commits.len());
-                structured_output(self.capped_text(&text), &result)
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_result = sanitize_multi_commit_result(result, cap);
+                structured_output(self.capped_text(&text), &sanitized_result)
             }
 
             GitToolInput::Changelog {
@@ -638,8 +641,10 @@ impl GitTool {
                     }
                 };
                 let result = backend.branch(&branch_action, cancel).await?;
-                let text = if result.action == "list" {
-                    result
+                let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
+                let sanitized_result = sanitize_branch_result(result, cap);
+                let text = if sanitized_result.action == "list" {
+                    sanitized_result
                         .branches
                         .iter()
                         .map(|branch| {
@@ -651,11 +656,11 @@ impl GitTool {
                 } else {
                     format!(
                         "branch {}: {}",
-                        result.action,
-                        result.branch.as_deref().unwrap_or_default()
+                        sanitized_result.action,
+                        sanitized_result.branch.as_deref().unwrap_or_default()
                     )
                 };
-                structured_output(self.capped_text(&text), &result)
+                structured_output(self.capped_text(&text), &sanitized_result)
             }
         }
     }
@@ -816,9 +821,11 @@ fn structured_output<Payload: Serialize>(
     text: String,
     payload: &Payload,
 ) -> Result<ToolOutput, GitToolError> {
-    let details_json = serde_json::to_value(payload).map_err(|error| GitToolError::PatchError {
-        message: format!("failed serializing tool details: {error}"),
-    })?;
+    let mut details_json =
+        serde_json::to_value(payload).map_err(|error| GitToolError::PatchError {
+            message: format!("failed serializing tool details: {error}"),
+        })?;
+    scrub_json_strings(&mut details_json);
     Ok(ToolOutput {
         content_blocks: vec![ContentBlock::Text { text }],
         details_json,

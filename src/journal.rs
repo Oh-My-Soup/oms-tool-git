@@ -8,14 +8,12 @@ mod attribution;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, WorkspaceBoundary};
+use oms_platform_fs_safe::{EntryKind, WorkspaceBoundary, is_reserved_metadata_component};
 use serde::{Deserialize, Serialize};
 
 use self::attribution::attribute_file_records;
@@ -26,7 +24,9 @@ pub use self::attribution::{
 use crate::{
     diff::join_patches,
     error::GitToolError,
-    safety::{AgentId, SafeRepoPath, read_confined_utf8, stat_confined_entry},
+    safety::{
+        AgentId, SafeRepoPath, read_confined_utf8, stat_confined_entry, write_confined_atomic,
+    },
 };
 
 /// Maximum records retained in a single [`ChangeJournal`] (`CS-37`).
@@ -132,13 +132,13 @@ pub struct ChangeRecord {
 struct JournalState {
     next_id: u64,
     records: Vec<ChangeRecord>,
+    persisted_bytes: Vec<u8>,
 }
 
 #[derive(Debug)]
 struct JournalStorage {
     boundary: WorkspaceBoundary,
     relative_path: SafeRepoPath,
-    absolute_path: PathBuf,
 }
 
 /// Thread-safe, bounded, append-only per-agent change journal.
@@ -161,6 +161,7 @@ impl ChangeJournal {
             state: Mutex::new(JournalState {
                 next_id: 1,
                 records: Vec::new(),
+                persisted_bytes: Vec::new(),
             }),
             storage: None,
         }
@@ -171,9 +172,19 @@ impl ChangeJournal {
         boundary: &WorkspaceBoundary,
         relative_path: &SafeRepoPath,
     ) -> Result<Self, GitToolError> {
-        let contained = boundary.resolve(Path::new(relative_path.as_str()))?;
+        let _contained = boundary.resolve(Path::new(relative_path.as_str()))?;
+        if relative_path
+            .as_relative()
+            .segments()
+            .any(is_reserved_metadata_component)
+        {
+            return Err(GitToolError::workspace_escape(
+                "change journal path must not target reserved metadata components",
+            ));
+        }
         let mut records = Vec::new();
         let mut next_id = 1u64;
+        let mut persisted_bytes = Vec::new();
 
         if let Some(entry) = stat_confined_entry(boundary.as_path(), relative_path)? {
             if entry.kind == EntryKind::Symlink {
@@ -220,14 +231,18 @@ impl ChangeJournal {
                 }
                 records.push(parsed);
             }
+            persisted_bytes = raw.into_bytes();
         }
 
         Ok(Self {
-            state: Mutex::new(JournalState { next_id, records }),
+            state: Mutex::new(JournalState {
+                next_id,
+                records,
+                persisted_bytes,
+            }),
             storage: Some(JournalStorage {
                 boundary: boundary.clone(),
                 relative_path: relative_path.clone(),
-                absolute_path: contained.absolute,
             }),
         })
     }
@@ -283,33 +298,53 @@ impl ChangeJournal {
         };
 
         if let Some(storage) = &self.storage {
-            let _reverified = storage
-                .boundary
-                .resolve(Path::new(storage.relative_path.as_str()))?;
-            if let Some(existing) =
-                stat_confined_entry(storage.boundary.as_path(), &storage.relative_path)?
-            {
-                if existing.kind == EntryKind::Symlink {
-                    return Err(GitToolError::workspace_escape(
-                        "change journal path replaced with symlink",
-                    ));
-                }
-            }
-            if let Some(parent_dir) = storage.absolute_path.parent() {
-                fs::create_dir_all(parent_dir)
-                    .map_err(|error| GitToolError::io("creating journal parent dir", &error))?;
-            }
             let encoded =
                 serde_json::to_string(&record).map_err(|error| GitToolError::JournalError {
                     message: format!("failed serializing journal record: {error}"),
                 })?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&storage.absolute_path)
-                .map_err(|error| GitToolError::io("opening journal JSONL", &error))?;
-            writeln!(file, "{encoded}")
-                .map_err(|error| GitToolError::io("appending journal JSONL", &error))?;
+            let needs_leading_newline =
+                !guard.persisted_bytes.is_empty() && !guard.persisted_bytes.ends_with(b"\n");
+            let newline_overhead = if needs_leading_newline {
+                2usize
+            } else {
+                1usize
+            };
+            let appended_bytes = encoded.len().checked_add(newline_overhead).ok_or(
+                GitToolError::ArithmeticOverflow {
+                    context: "journal_file_bytes",
+                },
+            )?;
+            let next_total_bytes = guard
+                .persisted_bytes
+                .len()
+                .checked_add(appended_bytes)
+                .ok_or(GitToolError::ArithmeticOverflow {
+                    context: "journal_file_bytes",
+                })?;
+            if next_total_bytes > MAX_JOURNAL_FILE_BYTES {
+                return Err(GitToolError::LimitExceeded {
+                    resource: "journal_file_bytes",
+                    actual: next_total_bytes,
+                    limit: MAX_JOURNAL_FILE_BYTES,
+                });
+            }
+
+            let prev_len = guard.persisted_bytes.len();
+            if needs_leading_newline {
+                guard.persisted_bytes.push(b'\n');
+            }
+            guard.persisted_bytes.extend_from_slice(encoded.as_bytes());
+            guard.persisted_bytes.push(b'\n');
+
+            if let Err(error) = write_confined_atomic(
+                storage.boundary.as_path(),
+                &storage.relative_path,
+                &guard.persisted_bytes,
+                true,
+            ) {
+                guard.persisted_bytes.truncate(prev_len);
+                return Err(error);
+            }
         }
 
         guard.next_id = next_id.as_u64();

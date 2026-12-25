@@ -5,7 +5,7 @@
 //! `--no-pager --color=never` flags, making both the argument construction and output parsers
 //! 100% deterministically testable even on hosts without `jj` installed.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use oms_platform_fs_safe::WorkspaceBoundary;
 use oms_sdk::CancelSignal;
@@ -16,8 +16,9 @@ use super::{
     VcsExecutionConfig, VcsKind,
 };
 use crate::{
+    diff::{HunkSelection, HunkSpec},
     error::{GitToolError, scrub_secrets},
-    process::{CommandRunner, CommandSpec},
+    process::{CommandRunner, CommandSpec, HARD_MAX_CAPTURE_BYTES, RawCommandOutput},
     safety::{BranchName, CommitOid, RevisionSpec, SafeRepoPath, validate_commit_message_bytes},
 };
 
@@ -481,6 +482,18 @@ impl JjBackend {
             .await
     }
 
+    async fn run_jj_raw(
+        &self,
+        args: Vec<String>,
+        max_bytes: Option<usize>,
+        cancel: CancelSignal,
+    ) -> Result<RawCommandOutput, GitToolError> {
+        let spec = CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), args)
+            .with_timeout(self.config.timeout)
+            .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
+        self.runner.run_raw(spec, cancel).await
+    }
+
     async fn run_jj_with_env(
         &self,
         args: Vec<String>,
@@ -549,6 +562,9 @@ impl JjBackend {
     }
 
     /// Read a file's contents at `@-` (parent commit of the working copy).
+    ///
+    /// Fails closed on capture truncation ([`GitToolError::LimitExceeded`]) and binary/non-UTF-8
+    /// baseline blobs ([`GitToolError::StagingConflict`]).
     pub async fn read_parent_file(
         &self,
         path: &SafeRepoPath,
@@ -565,11 +581,59 @@ impl JjBackend {
             "--".to_owned(),
             path.as_str().to_owned(),
         ];
-        let output = self.run_jj(args, None, cancel).await?;
+        let output = self.run_jj_raw(args, None, cancel).await?;
         if output.exit_code != 0 {
             return Ok(None);
         }
-        Ok(Some(output.stdout))
+        if output.stdout_truncated {
+            return Err(GitToolError::LimitExceeded {
+                resource: "parent_file_bytes",
+                actual: output.stdout.len().saturating_add(1),
+                limit: self.config.max_capture_bytes.min(HARD_MAX_CAPTURE_BYTES),
+            });
+        }
+        if output.stdout.contains(&0) {
+            return Err(GitToolError::StagingConflict {
+                message: format!("`{path}` at `@-` is a binary file; stage whole file explicitly"),
+            });
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| GitToolError::StagingConflict {
+            message: format!(
+                "`{path}` at `@-` is not valid UTF-8 text; stage whole file explicitly"
+            ),
+        })?;
+        Ok(Some(text))
+    }
+
+    /// Commit whole-file selections (`HunkSpec::All`) via `jj commit -- <paths...>`, failing
+    /// closed with [`GitToolError::UnsupportedOperation`] on sub-file hunk selections.
+    pub async fn commit_selections(
+        &self,
+        selections: &[HunkSelection],
+        request: &CommitRequest,
+        cancel: CancelSignal,
+    ) -> Result<CommitResult, GitToolError> {
+        if selections.is_empty() {
+            return Err(GitToolError::PatchError {
+                message: "at least one hunk selection is required".to_owned(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        let mut paths = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if !matches!(selection.hunks, HunkSpec::All) {
+                return Err(GitToolError::UnsupportedOperation {
+                    operation: "sub_file_hunk_commit",
+                    backend: "jj",
+                });
+            }
+            if seen.insert(selection.path.clone()) {
+                paths.push(selection.path.clone());
+            }
+        }
+        let mut scoped_request = request.clone();
+        scoped_request.paths = paths;
+        self.commit(&scoped_request, cancel).await
     }
 
     /// Create a commit (or update description when `amend == true`) via `jj commit`/`jj describe`.
@@ -683,7 +747,13 @@ impl JjBackend {
                     branch: Some(name.as_str().to_owned()),
                 })
             }
-            BranchAction::Delete { name, .. } => {
+            BranchAction::Delete { name, force } => {
+                if *force && !self.config.allow_force_branch_delete {
+                    return Err(GitToolError::unsafe_input(
+                        "force",
+                        "destructive force branch/bookmark deletion is disabled by policy",
+                    ));
+                }
                 let args = build_jj_bookmark_args(&JjBookmarkAction::Delete { name });
                 let _ = self.run_jj(args, None, cancel).await?.into_checked("jj")?;
                 Ok(BranchResult {

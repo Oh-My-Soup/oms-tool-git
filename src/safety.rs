@@ -14,6 +14,8 @@ use std::{
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::{
     ConfinedRoot, ContainedPath, DirEntryInfo, FsSafeError, WorkspaceBoundary, check_path_text,
+    names::{is_git_dir_name, name_key},
+    validate_relative_path,
 };
 use oms_sdk::is_bidi_control;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -128,6 +130,14 @@ impl SafeRepoPath {
             ));
         }
         check_path_text(raw_str)?;
+        // Reject cross-platform VCS metadata directory aliases across all platforms before
+        // platform-specific lexical normalization so `.git.`, `.git `, `.git::$INDEX_ALLOCATION`,
+        // `GIT~1`, and HFS+ invisible-Unicode spellings always fail closed as WorkspaceEscape.
+        if raw_str.split('/').any(is_vcs_metadata_segment) {
+            return Err(GitToolError::workspace_escape(
+                "access to internal VCS metadata directory (`.git`/`.jj`) is forbidden",
+            ));
+        }
         let relative = RelativeResourcePath::parse(raw_str)?;
         if relative.is_root() {
             return Err(GitToolError::unsafe_input(
@@ -135,6 +145,7 @@ impl SafeRepoPath {
                 "repository path must name a file or subdirectory",
             ));
         }
+        let _validated_segments = validate_relative_path(relative.as_str())?;
         for segment in relative.segments() {
             if segment.starts_with('-') {
                 return Err(GitToolError::unsafe_input(
@@ -145,6 +156,12 @@ impl SafeRepoPath {
             if is_vcs_metadata_segment(segment) {
                 return Err(GitToolError::workspace_escape(
                     "access to internal VCS metadata directory (`.git`/`.jj`) is forbidden",
+                ));
+            }
+            if segment.contains(':') {
+                return Err(GitToolError::unsafe_input(
+                    "path",
+                    "colon `:` is forbidden in repository paths to prevent ADS and magic pathspecs",
                 ));
             }
         }
@@ -218,7 +235,20 @@ pub fn resolve_workspace_subdir(
 }
 
 fn is_vcs_metadata_segment(segment: &str) -> bool {
-    segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".jj")
+    is_git_dir_name(segment) || is_jj_dir_name(segment)
+}
+
+fn is_jj_dir_name(segment: &str) -> bool {
+    let stripped = segment
+        .split(':')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(['.', ' ']);
+    let key = name_key(stripped);
+    key == ".jj"
+        || key.strip_prefix("jj~").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Validated non-flag Git/Jujutsu revision specification (e.g. `HEAD`, `main`, `HEAD~1`, `a..b`, `@-`).

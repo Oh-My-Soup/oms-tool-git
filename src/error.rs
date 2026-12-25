@@ -346,25 +346,180 @@ fn is_following_boundary(following: Option<char>) -> bool {
     }
 }
 
-fn token_end_index(text: &str) -> usize {
-    text.find(|character: char| {
-        character.is_whitespace()
-            || matches!(
-                character,
-                '\'' | '"' | ',' | ';' | ')' | ']' | '}' | '>' | '@'
-            )
-    })
-    .unwrap_or(text.len())
+fn is_pat_payload_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn is_sk_payload_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn is_bearer_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
+}
+
+fn is_basic_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn is_auth_scheme_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+/// Scan the longest leading ASCII token composed of `byte_allowed` bytes, optionally trimming
+/// sentence-ending trailing dots so `secret.` redacts to `[REDACTED].`.
+fn scan_token_prefix(text: &str, byte_allowed: fn(u8) -> bool, trim_trailing_dot: bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut end = bytes.iter().take_while(|byte| byte_allowed(**byte)).count();
+    if trim_trailing_dot {
+        while end > 0 && bytes.get(end.saturating_sub(1)) == Some(&b'.') {
+            end = end.saturating_sub(1);
+        }
+    }
+    end
+}
+
+/// Scan a single credential token after `Authorization: <scheme> `, preserving trailing `: `
+/// punctuation while still capturing `user:secret`-style embedded colons.
+fn scan_header_credential_token(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        let embedded_colon = byte == b':'
+            && bytes
+                .get(idx.saturating_add(1))
+                .is_some_and(|next| is_bearer_token_byte(*next));
+        if is_bearer_token_byte(byte) || embedded_colon {
+            idx = idx.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    while idx > 0 && bytes.get(idx.saturating_sub(1)) == Some(&b'.') {
+        idx = idx.saturating_sub(1);
+    }
+    idx
+}
+
+/// Parse one RFC 9110 `key=value` auth-param starting at `start`, returning its end byte offset.
+fn parse_one_auth_param(text: &str, start: usize) -> Option<usize> {
+    let slice = text.get(start..)?;
+    let bytes = slice.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let key_len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(**byte, b'_' | b'-' | b'.'))
+        .count();
+    if bytes.get(key_len) != Some(&b'=') {
+        return None;
+    }
+    let val_start = key_len.saturating_add(1);
+    let val_bytes = bytes.get(val_start..)?;
+    let first_val = *val_bytes.first()?;
+    if first_val == b'='
+        || first_val.is_ascii_whitespace()
+        || matches!(first_val, b',' | b'\r' | b'\n')
+    {
+        return None;
+    }
+
+    let val_len = if first_val == b'"' {
+        let mut cursor = 1usize;
+        let mut escaped = false;
+        while let Some(&byte) = val_bytes.get(cursor) {
+            if matches!(byte, b'\r' | b'\n') {
+                break;
+            }
+            cursor = cursor.saturating_add(1);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                break;
+            }
+        }
+        cursor
+    } else if val_bytes.get(..2) == Some(b"\\\"") {
+        let mut cursor = 2usize;
+        while let Some(&byte) = val_bytes.get(cursor) {
+            if matches!(byte, b'\r' | b'\n') {
+                break;
+            }
+            if byte == b'\\' && val_bytes.get(cursor.saturating_add(1)) == Some(&b'"') {
+                cursor = cursor.saturating_add(2);
+                break;
+            }
+            if byte == b'\\' && val_bytes.get(cursor.saturating_add(1)) == Some(&b'\\') {
+                cursor = cursor.saturating_add(2);
+                continue;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        cursor
+    } else {
+        let mut cursor = 0usize;
+        while let Some(&byte) = val_bytes.get(cursor) {
+            if byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b',' | b'\'' | b'"' | b'\\' | b')' | b']' | b'}' | b'>'
+                )
+            {
+                break;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        cursor
+    };
+    if val_len == 0 {
+        return None;
+    }
+    start.checked_add(val_start)?.checked_add(val_len)
+}
+
+/// Consume a comma-separated RFC 9110 `#auth-param` credential payload (such as `Digest`,
+/// `AWS4-HMAC-SHA256`, `OAuth`, or `Hawk`), returning its byte length (`0` if not auth-params).
+fn auth_params_end_index(text: &str) -> usize {
+    let mut pos = 0usize;
+    let mut pair_count = 0usize;
+    while let Some(pair_end) = parse_one_auth_param(text, pos) {
+        pos = pair_end;
+        pair_count = pair_count.saturating_add(1);
+        let Some(rest) = text.get(pos..) else {
+            break;
+        };
+        let ws_before_comma = rest
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let after_ws = pos.saturating_add(ws_before_comma);
+        if text.as_bytes().get(after_ws) == Some(&b',') {
+            let after_comma = after_ws.saturating_add(1);
+            let ws_after_comma = text
+                .get(after_comma..)
+                .unwrap_or_default()
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+            let next_pos = after_comma.saturating_add(ws_after_comma);
+            if parse_one_auth_param(text, next_pos).is_some() {
+                pos = next_pos;
+                continue;
+            }
+        }
+        break;
+    }
+    if pair_count > 0 { pos } else { 0 }
 }
 
 fn looks_like_bearer_secret(token: &str) -> bool {
     if token.len() < 8 {
         return false;
     }
-    if !token.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
-    }) {
+    if !token.bytes().all(is_bearer_token_byte) {
         return false;
     }
     let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
@@ -379,9 +534,7 @@ fn looks_like_basic_base64_secret(token: &str) -> bool {
     if token.len() < 8 {
         return false;
     }
-    if !token.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
-    }) {
+    if !token.bytes().all(is_basic_token_byte) {
         return false;
     }
     let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
@@ -394,9 +547,20 @@ fn looks_like_basic_base64_secret(token: &str) -> bool {
 /// `Bearer`/`Basic` secret tokens at strict word boundaries (`CS-55`).
 fn scrub_auth_headers(input: &str) -> String {
     let after_header_lines = scrub_authorization_header_values(input);
-    let after_bearer =
-        scrub_standalone_scheme(&after_header_lines, "bearer", looks_like_bearer_secret);
-    scrub_standalone_scheme(&after_bearer, "basic", looks_like_basic_base64_secret)
+    let after_bearer = scrub_standalone_scheme(
+        &after_header_lines,
+        "bearer",
+        is_bearer_token_byte,
+        true,
+        looks_like_bearer_secret,
+    );
+    scrub_standalone_scheme(
+        &after_bearer,
+        "basic",
+        is_basic_token_byte,
+        false,
+        looks_like_basic_base64_secret,
+    )
 }
 
 fn scrub_authorization_header_values(input: &str) -> String {
@@ -440,32 +604,66 @@ fn scrub_authorization_header_values(input: &str) -> String {
             .bytes()
             .take_while(|byte| matches!(byte, b' ' | b'\t'))
             .count();
-        let scheme_start = after_colon.saturating_add(ws_len);
-        let lower_after_ws = lower.get(scheme_start..).unwrap_or_default();
+        let value_start = after_colon.saturating_add(ws_len);
+        let value_slice = input.get(value_start..).unwrap_or_default();
 
-        let matched_scheme_len = ["bearer", "basic", "token"].iter().find_map(|scheme| {
-            lower_after_ws
-                .strip_prefix(scheme)
-                .filter(|tail| tail.starts_with(' ') || tail.starts_with('\t'))
-                .map(|_| scheme.len())
-        });
+        if value_slice.is_empty() || value_slice.starts_with(REDACTED_SECRET_MARKER) {
+            output.push_str(input.get(byte_pos..after_colon).unwrap_or_default());
+            byte_pos = after_colon;
+            continue;
+        }
 
-        if let Some(scheme_len) = matched_scheme_len {
-            let after_scheme = scheme_start.saturating_add(scheme_len);
+        let scheme_len = value_slice
+            .bytes()
+            .take_while(|byte| is_auth_scheme_byte(*byte))
+            .count();
+        let has_valid_scheme = scheme_len > 0
+            && value_slice
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+
+        if has_valid_scheme {
+            let after_scheme = value_start.saturating_add(scheme_len);
             let after_scheme_slice = input.get(after_scheme..).unwrap_or_default();
             let gap_len = after_scheme_slice
                 .bytes()
                 .take_while(|byte| matches!(byte, b' ' | b'\t'))
                 .count();
-            let token_start = after_scheme.saturating_add(gap_len);
-            let token_slice = input.get(token_start..).unwrap_or_default();
-            let tok_len = token_end_index(token_slice);
-            if tok_len >= 4 {
-                output.push_str(input.get(byte_pos..token_start).unwrap_or_default());
-                output.push_str(REDACTED_SECRET_MARKER);
-                byte_pos = token_start.saturating_add(tok_len);
-                continue;
+            if gap_len > 0 {
+                let cred_start = after_scheme.saturating_add(gap_len);
+                let cred_slice = input.get(cred_start..).unwrap_or_default();
+                if cred_slice.starts_with(REDACTED_SECRET_MARKER) {
+                    let end = cred_start.saturating_add(REDACTED_SECRET_MARKER.len());
+                    output.push_str(input.get(byte_pos..end).unwrap_or_default());
+                    byte_pos = end;
+                    continue;
+                }
+                let param_len = auth_params_end_index(cred_slice);
+                if param_len > 0 {
+                    output.push_str(input.get(byte_pos..cred_start).unwrap_or_default());
+                    output.push_str(REDACTED_SECRET_MARKER);
+                    byte_pos = cred_start.saturating_add(param_len);
+                    continue;
+                }
+                let tok_len = scan_header_credential_token(cred_slice);
+                if tok_len >= 4 {
+                    output.push_str(input.get(byte_pos..cred_start).unwrap_or_default());
+                    output.push_str(REDACTED_SECRET_MARKER);
+                    byte_pos = cred_start.saturating_add(tok_len);
+                    continue;
+                }
             }
+        }
+
+        // Scheme-less raw credential directly after `Authorization:` (e.g. raw API token).
+        let raw_tok_len = scan_token_prefix(value_slice, is_bearer_token_byte, true);
+        let raw_candidate = value_slice.get(..raw_tok_len).unwrap_or_default();
+        if looks_like_bearer_secret(raw_candidate) {
+            output.push_str(input.get(byte_pos..value_start).unwrap_or_default());
+            output.push_str(REDACTED_SECRET_MARKER);
+            byte_pos = value_start.saturating_add(raw_tok_len);
+            continue;
         }
 
         output.push_str(input.get(byte_pos..after_colon).unwrap_or_default());
@@ -475,7 +673,13 @@ fn scrub_authorization_header_values(input: &str) -> String {
     output
 }
 
-fn scrub_standalone_scheme(input: &str, scheme_lower: &str, predicate: fn(&str) -> bool) -> String {
+fn scrub_standalone_scheme(
+    input: &str,
+    scheme_lower: &str,
+    byte_allowed: fn(u8) -> bool,
+    trim_trailing_dot: bool,
+    predicate: fn(&str) -> bool,
+) -> String {
     let mut output = String::with_capacity(input.len());
     let lower = input.to_ascii_lowercase();
     let mut byte_pos = 0usize;
@@ -494,11 +698,15 @@ fn scrub_standalone_scheme(input: &str, scheme_lower: &str, predicate: fn(&str) 
             .get(..abs_start)
             .and_then(|before| before.chars().next_back());
         let after_slice = input.get(after_scheme..).unwrap_or_default();
+        let ws_len = after_slice
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
 
-        if is_preceding_boundary(preceding) && after_slice.starts_with(' ') {
-            let token_start = after_scheme.saturating_add(1);
+        if is_preceding_boundary(preceding) && ws_len > 0 {
+            let token_start = after_scheme.saturating_add(ws_len);
             let token_slice = input.get(token_start..).unwrap_or_default();
-            let tok_len = token_end_index(token_slice);
+            let tok_len = scan_token_prefix(token_slice, byte_allowed, trim_trailing_dot);
             let candidate = token_slice.get(..tok_len).unwrap_or_default();
             if candidate != REDACTED_SECRET_MARKER && predicate(candidate) {
                 output.push_str(input.get(byte_pos..token_start).unwrap_or_default());
@@ -531,9 +739,21 @@ fn scrub_known_token_prefixes(input: &str) -> String {
         "xoxp-",
         "x-access-token:",
     ] {
-        current = replace_bounded_prefixed_token(&current, prefix, is_standard_pat_payload);
+        current = replace_bounded_prefixed_token(
+            &current,
+            prefix,
+            is_pat_payload_byte,
+            true,
+            is_standard_pat_payload,
+        );
     }
-    current = replace_bounded_prefixed_token(&current, "sk-", is_sk_secret_payload);
+    current = replace_bounded_prefixed_token(
+        &current,
+        "sk-",
+        is_sk_payload_byte,
+        false,
+        is_sk_secret_payload,
+    );
     for aws_prefix in ["AKIA", "ASIA"] {
         current = replace_bounded_aws_key(&current, aws_prefix);
     }
@@ -541,20 +761,14 @@ fn scrub_known_token_prefixes(input: &str) -> String {
 }
 
 fn is_standard_pat_payload(payload: &str) -> bool {
-    payload.len() >= 8
-        && payload
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    payload.len() >= 8 && payload.bytes().all(is_pat_payload_byte)
 }
 
 fn is_sk_secret_payload(payload: &str) -> bool {
     if payload.len() < 12 {
         return false;
     }
-    if !payload
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+    if !payload.bytes().all(is_sk_payload_byte) {
         return false;
     }
     let has_digit = payload.bytes().any(|byte| byte.is_ascii_digit());
@@ -564,6 +778,8 @@ fn is_sk_secret_payload(payload: &str) -> bool {
 fn replace_bounded_prefixed_token(
     input: &str,
     prefix: &str,
+    byte_allowed: fn(u8) -> bool,
+    trim_trailing_dot: bool,
     payload_matches: fn(&str) -> bool,
 ) -> String {
     let mut output = String::with_capacity(input.len());
@@ -585,7 +801,7 @@ fn replace_bounded_prefixed_token(
 
         if is_preceding_boundary(preceding) {
             let payload_slice = input.get(after_prefix..).unwrap_or_default();
-            let payload_len = token_end_index(payload_slice);
+            let payload_len = scan_token_prefix(payload_slice, byte_allowed, trim_trailing_dot);
             let payload = payload_slice.get(..payload_len).unwrap_or_default();
             if payload_matches(payload) {
                 output.push_str(input.get(byte_pos..abs_start).unwrap_or_default());

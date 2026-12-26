@@ -259,7 +259,115 @@ pub(super) fn build_footprint(mutating: bool) -> ConflictFootprint {
     }
 }
 
-pub(super) fn git_tool_input_schema() -> Value {
+/// Flat object rather than one variant per mode: several providers reject `oneOf`.
+fn selections_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Files or hunks to stage or commit",
+        "items": {
+            "type": "object",
+            "required": ["path", "hunks"],
+            "properties": {
+                "path": { "type": "string", "description": "Path relative to the repository root" },
+                "hunks": {
+                    "type": "object",
+                    "required": ["mode"],
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["all", "indices", "line_range"],
+                            "description": "`indices` needs `indices`; `line_range` needs `start` and `end`"
+                        },
+                        "indices": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "description": "1-based hunk numbers within the diff of the file"
+                        },
+                        "start": { "type": "integer", "minimum": 1, "description": "First line in the new file" },
+                        "end": { "type": "integer", "minimum": 1, "description": "Last line in the new file" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn commit_type_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["feat", "fix", "perf", "refactor", "style", "docs", "test", "ci", "build", "chore"]
+    })
+}
+
+fn string_list_schema() -> Value {
+    json!({ "type": "array", "items": { "type": "string" } })
+}
+
+/// Changelog entries by category, under the aliases without spaces: Anthropic rejects others.
+fn changelog_entries_schema() -> Value {
+    let categories: Map<String, Value> = ChangelogCategory::ALL
+        .iter()
+        .map(|category| {
+            let alias = category.as_heading().to_lowercase().replace(' ', "_");
+            (alias, string_list_schema())
+        })
+        .collect();
+    json!({ "type": "object", "properties": categories })
+}
+
+fn plan_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Commits to create with `multi_commit`",
+        "required": ["commits"],
+        "properties": {
+            "commits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["message", "selections"],
+                    "properties": {
+                        "message": {
+                            "type": "object",
+                            "required": ["commit_type", "summary"],
+                            "properties": {
+                                "commit_type": commit_type_schema(),
+                                "scope": { "type": "string" },
+                                "summary": { "type": "string" },
+                                "body": string_list_schema(),
+                                "footers": string_list_schema()
+                            }
+                        },
+                        "selections": selections_schema(),
+                        "dependencies": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 0 },
+                            "description": "0-based positions in `commits` that must be created first"
+                        },
+                        "changelog": {
+                            "type": "object",
+                            "required": ["update"],
+                            "properties": {
+                                "path": { "type": "string" },
+                                "update": {
+                                    "type": "object",
+                                    "properties": {
+                                        "additions": changelog_entries_schema(),
+                                        "deletions": changelog_entries_schema()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// `with_agent_scope` adds the fields that select the changes of one agent. They work only with a
+/// [`crate::ChangeJournal`].
+pub(super) fn git_tool_input_schema(with_agent_scope: bool) -> Value {
     let mut props = Map::new();
     props.insert(
         "operation".to_owned(),
@@ -278,10 +386,7 @@ pub(super) fn git_tool_input_schema() -> Value {
         }),
     );
     props.insert("working_subdir".to_owned(), json!({ "type": "string" }));
-    props.insert(
-        "paths".to_owned(),
-        json!({ "type": "array", "items": { "type": "string" } }),
-    );
+    props.insert("paths".to_owned(), string_list_schema());
     props.insert("include_untracked".to_owned(), json!({ "type": "boolean" }));
     props.insert("staged".to_owned(), json!({ "type": "boolean" }));
     props.insert("base".to_owned(), json!({ "type": "string" }));
@@ -301,28 +406,18 @@ pub(super) fn git_tool_input_schema() -> Value {
     );
     props.insert("rev".to_owned(), json!({ "type": "string" }));
     props.insert("path".to_owned(), json!({ "type": "string" }));
-    props.insert("selections".to_owned(), json!({ "type": "array" }));
-    props.insert("agent_id".to_owned(), json!({ "type": "string" }));
-    props.insert("include_subagents".to_owned(), json!({ "type": "boolean" }));
-    props.insert("fail_on_entangled".to_owned(), json!({ "type": "boolean" }));
+    props.insert("selections".to_owned(), selections_schema());
+    if with_agent_scope {
+        props.insert("agent_id".to_owned(), json!({ "type": "string" }));
+        props.insert("include_subagents".to_owned(), json!({ "type": "boolean" }));
+        props.insert("fail_on_entangled".to_owned(), json!({ "type": "boolean" }));
+    }
     props.insert("message".to_owned(), json!({ "type": "string" }));
-    props.insert(
-        "commit_type".to_owned(),
-        json!({
-            "type": "string",
-            "enum": ["feat", "fix", "perf", "refactor", "style", "docs", "test", "ci", "build", "chore"]
-        }),
-    );
+    props.insert("commit_type".to_owned(), commit_type_schema());
     props.insert("scope".to_owned(), json!({ "type": "string" }));
     props.insert("summary".to_owned(), json!({ "type": "string" }));
-    props.insert(
-        "body".to_owned(),
-        json!({ "type": "array", "items": { "type": "string" } }),
-    );
-    props.insert(
-        "footers".to_owned(),
-        json!({ "type": "array", "items": { "type": "string" } }),
-    );
+    props.insert("body".to_owned(), string_list_schema());
+    props.insert("footers".to_owned(), string_list_schema());
     props.insert("allow_empty".to_owned(), json!({ "type": "boolean" }));
     props.insert("amend".to_owned(), json!({ "type": "boolean" }));
     props.insert("no_verify".to_owned(), json!({ "type": "boolean" }));
@@ -337,12 +432,12 @@ pub(super) fn git_tool_input_schema() -> Value {
             }
         }),
     );
-    props.insert("plan".to_owned(), json!({ "type": "object" }));
+    props.insert("plan".to_owned(), plan_schema());
     props.insert("auto_plan".to_owned(), json!({ "type": "boolean" }));
     props.insert("scope_hint".to_owned(), json!({ "type": "string" }));
     props.insert("dry_run".to_owned(), json!({ "type": "boolean" }));
-    props.insert("entries".to_owned(), json!({ "type": "object" }));
-    props.insert("deletions".to_owned(), json!({ "type": "object" }));
+    props.insert("entries".to_owned(), changelog_entries_schema());
+    props.insert("deletions".to_owned(), changelog_entries_schema());
     props.insert("stage".to_owned(), json!({ "type": "boolean" }));
     props.insert(
         "action".to_owned(),

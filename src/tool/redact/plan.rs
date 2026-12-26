@@ -274,6 +274,7 @@ pub(in crate::tool) fn sanitize_commit_result(
         oid: result.oid,
         subject,
         files,
+        skipped: result.skipped,
     }
 }
 
@@ -552,6 +553,7 @@ pub(in crate::tool) fn sanitize_multi_commit_result(
             oid: commit.oid,
             subject,
             files,
+            skipped: commit.skipped,
         });
     }
     let mut changelog_budget = max_bytes;

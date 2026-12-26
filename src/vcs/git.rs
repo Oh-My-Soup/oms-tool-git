@@ -5,6 +5,7 @@
 mod isolated;
 mod parse;
 mod safety_checks;
+mod skipped_steps;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,9 +35,14 @@ use crate::{
     },
 };
 
+/// Endpoint that makes `git-lfs` use only objects it already has. `GIT_ALLOW_PROTOCOL` does not
+/// bind `git-lfs`, and the repository could otherwise name any server in `.lfsconfig`.
+const NO_LFS_DOWNLOAD: &str = "lfs.url=file:///dev/null";
+
 /// Safe Git CLI overrides applied to every read-only invocation so hostile `.git/config`
-/// cannot execute fsmonitor daemons, hooks, external pagers, diff drivers, submodules, or network
-/// transports, and diff prefixes stay deterministic.
+/// cannot execute fsmonitor daemons, hooks, external pagers, diff drivers, signature checkers,
+/// submodules, or network transports, and neither it nor the user's own config changes the output
+/// that this crate parses.
 pub(super) const SAFE_GIT_READ_ARGS: &[&str] = &[
     "--no-optional-locks",
     "-c",
@@ -50,10 +56,6 @@ pub(super) const SAFE_GIT_READ_ARGS: &[&str] = &[
         "core.hooksPath=/dev/null"
     },
     "-c",
-    "core.excludesFile=",
-    "-c",
-    "core.attributesFile=",
-    "-c",
     "core.pager=cat",
     "-c",
     "core.sshCommand=false",
@@ -65,6 +67,20 @@ pub(super) const SAFE_GIT_READ_ARGS: &[&str] = &[
     "diff.mnemonicPrefix=false",
     "-c",
     "diff.external=",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+    "-c",
+    "diff.context=3",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "column.ui=never",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    NO_LFS_DOWNLOAD,
     "-c",
     "submodule.recurse=false",
     "-c",
@@ -89,10 +105,6 @@ const SAFE_GIT_WRITE_ARGS: &[&str] = &[
         "core.hooksPath=/dev/null"
     },
     "-c",
-    "core.excludesFile=",
-    "-c",
-    "core.attributesFile=",
-    "-c",
     "core.pager=cat",
     "-c",
     "core.sshCommand=false",
@@ -104,6 +116,20 @@ const SAFE_GIT_WRITE_ARGS: &[&str] = &[
     "diff.mnemonicPrefix=false",
     "-c",
     "diff.external=",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+    "-c",
+    "diff.context=3",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "column.ui=never",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    NO_LFS_DOWNLOAD,
     "-c",
     "commit.gpgSign=false",
     "-c",
@@ -235,13 +261,21 @@ impl GitBackend {
 
     /// Resolve current `HEAD` commit OID, returning `Ok(None)` for an unborn branch.
     pub async fn head_oid(&self, cancel: CancelSignal) -> Result<Option<CommitOid>, GitToolError> {
+        self.resolve_optional_commit("HEAD", cancel).await
+    }
+
+    async fn resolve_optional_commit(
+        &self,
+        reference: &str,
+        cancel: CancelSignal,
+    ) -> Result<Option<CommitOid>, GitToolError> {
         let output = self
             .run_read(
                 vec![
                     "rev-parse".to_owned(),
                     "--verify".to_owned(),
                     "--quiet".to_owned(),
-                    "HEAD".to_owned(),
+                    reference.to_owned(),
                 ],
                 None,
                 cancel,
@@ -764,19 +798,23 @@ impl GitBackend {
                 args.push(path.as_str().to_owned());
             }
         }
+        let skipped = self
+            .skipped_commit_steps(request.no_verify, cancel.clone())
+            .await?;
         let _ = self
             .run_write(
                 args,
                 Some(request.message.as_bytes().to_vec()),
                 extra_env,
-                cancel.clone(),
+                cancel,
             )
             .await?
             .into_checked("git")?;
 
-        let oid = self.head_oid(cancel.clone()).await?;
+        // The commit exists now, so a late cancellation must not report it as failed.
+        let oid = self.head_oid(CancelSignal::never()).await?;
         let files = self
-            .committed_files_for_head(cancel)
+            .committed_files("HEAD", CancelSignal::never())
             .await
             .unwrap_or_default();
         let subject = request
@@ -792,11 +830,13 @@ impl GitBackend {
             oid,
             subject,
             files,
+            skipped,
         })
     }
 
-    async fn committed_files_for_head(
+    async fn committed_files(
         &self,
+        commit: &str,
         cancel: CancelSignal,
     ) -> Result<Vec<String>, GitToolError> {
         let output = self
@@ -807,7 +847,7 @@ impl GitBackend {
                     "--name-only".to_owned(),
                     "-r".to_owned(),
                     "--root".to_owned(),
-                    "HEAD".to_owned(),
+                    commit.to_owned(),
                 ],
                 None,
                 cancel,

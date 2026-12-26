@@ -997,6 +997,22 @@ fn vcs_auto_detection_prefers_deepest_root_and_handles_colocated_jj_and_git() {
     assert_eq!(inner_git.kind, VcsKind::Git);
     assert_eq!(inner_git.repo_root, nested_git);
 
+    // A `.jj` inside a git clone can be plain files of that clone, so it needs a preference.
+    let clone = root.path().join("packages/clone");
+    let planted = clone.join("sub");
+    fs::create_dir_all(clone.join(".git")).unwrap();
+    fs::create_dir_all(planted.join(".jj/repo")).unwrap();
+    let outer_git = detect_vcs_in_boundary(&boundary, &planted, VcsPreference::Auto)
+        .unwrap()
+        .unwrap();
+    assert_eq!(outer_git.kind, VcsKind::Git);
+    assert_eq!(outer_git.repo_root, clone);
+    let chosen_jj = detect_vcs_in_boundary(&boundary, &planted, VcsPreference::PreferJj)
+        .unwrap()
+        .unwrap();
+    assert_eq!(chosen_jj.kind, VcsKind::Jj);
+    assert_eq!(chosen_jj.repo_root, planted);
+
     // Colocated .jj + .git at the same root
     fs::create_dir_all(root.path().join(".git")).unwrap();
     let colocated_auto = detect_vcs_in_boundary(&boundary, root.path(), VcsPreference::Auto)

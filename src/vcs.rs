@@ -71,7 +71,7 @@ impl VcsKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VcsPreference {
-    /// Auto-detect: deepest root wins; colocated `.jj` + `.git` at the same root defaults to Git
+    /// Auto-detect: deepest root wins, but a `.jj` below a `.git` root is ignored; colocated `.jj` + `.git` at the same root defaults to Git
     /// so index/hunk-staging workflows work out of the box.
     #[default]
     Auto,
@@ -330,6 +330,9 @@ pub struct CommitResult {
     /// Files included in this commit (when known).
     #[serde(default)]
     pub files: Vec<String>,
+    /// Steps of the user's own `git commit` that were left out, such as hooks and signing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 /// Result of selective hunk staging.
@@ -367,7 +370,9 @@ impl Default for VcsExecutionConfig {
 /// Detect `.jj` and/or `.git` strictly inside `boundary`, walking upward from `start_dir`
 /// without ever inspecting any directory outside `boundary` (`R13`).
 ///
-/// The deepest nested VCS root wins. When both `.jj` and `.git` exist at the exact same root
+/// The deepest nested VCS root wins, except that a `.jj` below a `.git` root counts only with
+/// [`VcsPreference::PreferJj`]: a normal clone can contain such a directory as plain files, and `jj`
+/// would load the config in it. When both `.jj` and `.git` exist at the exact same root
 /// (colocated workspace), `preference` selects the active backend (`Auto` and `PreferGit` pick
 /// [`VcsKind::Git`]; `PreferJj` picks [`VcsKind::Jj`]).
 pub fn detect_vcs_in_boundary(
@@ -430,7 +435,9 @@ pub fn detect_vcs_in_boundary(
                     repo_root: git_root,
                     colocated: true,
                 }))
-            } else if is_strict_descendant(&jj_root, &git_root) {
+            } else if preference == VcsPreference::PreferJj
+                && is_strict_descendant(&jj_root, &git_root)
+            {
                 Ok(Some(VcsDiscovery {
                     kind: VcsKind::Jj,
                     repo_root: jj_root,

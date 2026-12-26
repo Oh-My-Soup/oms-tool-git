@@ -25,6 +25,16 @@ use crate::{
 const JJ_RECORD_SEPARATOR: char = '\x1e';
 const JJ_UNIT_SEPARATOR: char = '\x1f';
 
+/// Overrides placed before every `jj` command, because config that comes with the repository can
+/// name the signing program and the filesystem monitor. `core.fsmonitor` is the name that older
+/// versions use.
+const SAFE_JJ_CONFIG_ARGS: [&str; 4] = [
+    "--config=signing.behavior=\"drop\"",
+    "--config=signing.backend=\"none\"",
+    "--config=fsmonitor.backend=\"none\"",
+    "--config=core.fsmonitor=\"none\"",
+];
+
 /// Jujutsu log template emitting unambiguous unit/record-separated fields.
 pub const JJ_LOG_TEMPLATE: &str = r#"commit_id ++ "\x1f" ++ change_id.short(8) ++ "\x1f" ++ author.name() ++ "\x1f" ++ author.timestamp() ++ "\x1f" ++ description.first_line() ++ "\x1e""#;
 
@@ -488,10 +498,19 @@ impl JjBackend {
         max_bytes: Option<usize>,
         cancel: CancelSignal,
     ) -> Result<RawCommandOutput, GitToolError> {
-        let spec = CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), args)
-            .with_timeout(self.config.timeout)
-            .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
+        let spec = self.jj_command(args, max_bytes);
         self.runner.run_raw(spec, cancel).await
+    }
+
+    fn jj_command(&self, args: Vec<String>, max_bytes: Option<usize>) -> CommandSpec {
+        let full_args = SAFE_JJ_CONFIG_ARGS
+            .iter()
+            .map(|setting| (*setting).to_owned())
+            .chain(args)
+            .collect();
+        CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), full_args)
+            .with_timeout(self.config.timeout)
+            .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes))
     }
 
     async fn run_jj_with_env(
@@ -501,9 +520,7 @@ impl JjBackend {
         max_bytes: Option<usize>,
         cancel: CancelSignal,
     ) -> Result<crate::process::CommandOutput, GitToolError> {
-        let mut spec = CommandSpec::new("jj", self.boundary.as_path().to_path_buf(), args)
-            .with_timeout(self.config.timeout)
-            .with_max_capture_bytes(max_bytes.unwrap_or(self.config.max_capture_bytes));
+        let mut spec = self.jj_command(args, max_bytes);
         for (env_key, env_value) in extra_env {
             spec = spec.with_env(env_key, env_value);
         }
@@ -692,6 +709,7 @@ impl JjBackend {
             oid: latest.map(|entry| entry.oid),
             subject,
             files,
+            skipped: Vec::new(),
         })
     }
 

@@ -446,7 +446,11 @@ impl GitTool {
                     .oid
                     .as_ref()
                     .map_or("(unknown)", |oid| oid.short());
-                let text = format!("committed {oid_str}: {}", sanitized_commit.subject);
+                let mut text = format!("committed {oid_str}: {}", sanitized_commit.subject);
+                for step in &sanitized_commit.skipped {
+                    text.push('\n');
+                    text.push_str(step);
+                }
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
                         text: self.capped_text(&text),
@@ -527,7 +531,17 @@ impl GitTool {
                     cancel,
                 )
                 .await?;
-                let text = format!("created {} split commit(s)", result.commits.len());
+                let mut text = format!("created {} split commit(s)", result.commits.len());
+                // The same steps are left out of every commit of the split.
+                for step in result
+                    .commits
+                    .iter()
+                    .take(1)
+                    .flat_map(|commit| &commit.skipped)
+                {
+                    text.push('\n');
+                    text.push_str(step);
+                }
                 let cap = self.config.max_output_bytes.min(HARD_MAX_OUTPUT_BYTES);
                 let sanitized_result = sanitize_multi_commit_result(result, cap);
                 structured_output(self.capped_text(&text), &sanitized_result)
@@ -775,10 +789,18 @@ impl GitTool {
 #[async_trait]
 impl Tool for GitTool {
     fn descriptor(&self) -> ToolDescriptor {
+        let agent_scope = self.config.journal.is_some();
+        let agent_commits = if agent_scope {
+            " per-agent ChangeJournal commits,"
+        } else {
+            ""
+        };
         ToolDescriptor {
             tool_id: GIT_TOOL_ID.to_owned(),
-            description: "Workspace-confined Git and Jujutsu (jj) VCS tool supporting status, diff, log, selective hunk staging, per-agent ChangeJournal commits, CS-60 Conventional Commit multi-commit splitting, Keep-a-Changelog updates, and branch operations.".to_owned(),
-            input_schema_json: git_tool_input_schema(),
+            description: format!(
+                "Workspace-confined Git and Jujutsu (jj) VCS tool supporting status, diff, log, selective hunk staging,{agent_commits} CS-60 Conventional Commit multi-commit splitting, Keep-a-Changelog updates, and branch operations. Commits are unsigned and run no Git hooks."
+            ),
+            input_schema_json: git_tool_input_schema(agent_scope),
             scheduling_class: SchedulingClass::Write,
             conflict_footprint: Some(build_footprint(true)),
             approval_severity: ApprovalSeverity::Medium,

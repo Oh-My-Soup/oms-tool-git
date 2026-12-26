@@ -1132,9 +1132,14 @@ async fn git_tool_commit_with_whole_file_selections_dispatches_paths_on_jujutsu(
     let specs = runner.recorded_specs();
     assert_eq!(specs.len(), 2);
     assert_eq!(specs[0].program, "jj");
+    // The overrides come first, so that config from the repository cannot name programs.
     assert_eq!(
         specs[0].args,
         vec![
+            "--config=signing.behavior=\"drop\"",
+            "--config=signing.backend=\"none\"",
+            "--config=fsmonitor.backend=\"none\"",
+            "--config=core.fsmonitor=\"none\"",
             "--no-pager",
             "--color=never",
             "commit",

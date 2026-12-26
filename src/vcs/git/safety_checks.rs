@@ -27,7 +27,11 @@ use crate::{
 
 /// Regex matching repo- or worktree-scoped Git config keys capable of code execution or working
 /// tree redirection (`CS-34`).
-const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|merge\..+\.driver$|core\.worktree$)";
+///
+/// `hook.<name>.command` runs without a file in the hooks directory since Git 2.54, so
+/// `core.hooksPath` does not stop it. The `lfs` keys name programs that the user's own LFS filter
+/// would start.
+const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|merge\..+\.driver$|core\.worktree$|hook\..+\.command$|lfs\..+\.(path|clean|smudge)$)";
 
 /// Maximum bytes read from a `.git` pointer file or linked-worktree `gitdir` back-pointer (`CS-37`).
 const MAX_GITDIR_POINTER_BYTES: u64 = 4_096;
@@ -37,8 +41,8 @@ const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
 
 impl GitBackend {
     /// Fail closed if the repository's local or worktree Git configuration defines executable
-    /// `filter.*` or `merge.*.driver` programs, or overrides `core.worktree` to redirect Git
-    /// operations outside the confined workspace boundary.
+    /// `filter.*`, `merge.*.driver`, `hook.*.command`, or LFS programs, or overrides
+    /// `core.worktree` to redirect Git operations outside the confined workspace boundary.
     pub(super) async fn ensure_no_unsafe_repo_config(
         &self,
         cancel: CancelSignal,
@@ -185,7 +189,7 @@ fn check_unsafe_config_matches(stdout: &str) -> Result<(), GitToolError> {
                 "git.config",
                 format!(
                     "repository defines unsafe `{key_name}` in `{scope}` config scope; \
-                     repo-defined filters, merge drivers, and core.worktree overrides are blocked"
+                     repo-defined filters, merge drivers, hooks, LFS programs, and core.worktree overrides are blocked"
                 ),
             ));
         }

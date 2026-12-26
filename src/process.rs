@@ -7,9 +7,10 @@
 //! - Resolves bare VCS executables (`git`/`jj`) strictly from safe absolute `PATH` directories
 //!   outside the untrusted workspace (`R13`).
 //! - Pins `LC_MESSAGES=C`, `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, `GIT_EDITOR=true`,
-//!   `GIT_OPTIONAL_LOCKS=0`, `GIT_ALLOW_PROTOCOL=none`, `GIT_NO_LAZY_FETCH=1`,
-//!   `GIT_CONFIG_NOSYSTEM=1`, and `SSH_ASKPASS=false` so subprocesses never block on TTY prompts
-//!   or initiate network access.
+//!   `GIT_OPTIONAL_LOCKS=0`, `GIT_ALLOW_PROTOCOL=none`, `GIT_NO_LAZY_FETCH=1`, and
+//!   `SSH_ASKPASS=false` so subprocesses never block on TTY prompts or initiate network access.
+//! - Leaves the user's global and system Git config active: identity, line endings, LFS filters,
+//!   and the ignore file live there, and a commit made without them is wrong.
 //! - Caps captured stdout/stderr bytes before allocating unbounded buffers (`CS-37`).
 //! - Enforces hard timeouts, cooperative [`CancelSignal`] cancellation, and whole process-tree
 //!   termination via [`oms_confinement::ProcessTree`] (`CS-19`).
@@ -77,19 +78,18 @@ pub const NON_INTERACTIVE_ENV_VARS: &[(&str, &str)] = &[
     ("GIT_EDITOR", "true"),
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", "none"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    (
-        "GIT_CONFIG_GLOBAL",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-    ),
     ("SSH_ASKPASS", "false"),
     ("NO_COLOR", "1"),
 ];
 
 /// Safe non-secret host environment variables forwarded for temp/user directory discovery.
+///
+/// Git for Windows looks for the global config in `HOMEDRIVE` + `HOMEPATH` before `USERPROFILE`.
 const SAFE_PASSTHROUGH_ENV_VARS: &[&str] = &[
     "HOME",
     "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "XDG_CONFIG_HOME",
     "TMPDIR",
     "TEMP",
